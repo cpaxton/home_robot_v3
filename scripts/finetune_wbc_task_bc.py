@@ -17,7 +17,9 @@ from emet.rl.manipulation.wbc_env import OBSERVATION_LAYOUT_VERSION
 from emet.rl.manipulation.wbc_training import WbcPPO
 
 
-def load_task_data(paths: list[Path]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_task_data(
+    paths: list[Path], *, transport_only: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     observations: list[np.ndarray] = []
     actions: list[np.ndarray] = []
     episodes: list[np.ndarray] = []
@@ -31,6 +33,13 @@ def load_task_data(paths: list[Path]) -> tuple[np.ndarray, np.ndarray, np.ndarra
             ids = np.asarray(payload.get("episode_ids", np.zeros(len(inputs))), dtype=np.int64)
             if ids.shape != (len(inputs),) or np.any(ids < 0):
                 raise ValueError(f"{path} has invalid episode IDs")
+            if transport_only:
+                mask = payload.get("loaded_transport")
+                if mask is None or mask.dtype != np.bool_ or mask.shape != (len(inputs),):
+                    raise ValueError(f"{path} needs a boolean loaded_transport mask")
+                if not mask.any():
+                    raise ValueError(f"{path} contains no loaded transport samples")
+                inputs, labels, ids = inputs[mask], labels[mask], ids[mask]
         observations.append(inputs)
         actions.append(labels)
         episodes.append(ids + episode_offset)
@@ -45,6 +54,7 @@ def load_task_data(paths: list[Path]) -> tuple[np.ndarray, np.ndarray, np.ndarra
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fine-tune a WBC actor on task observations")
     parser.add_argument("--data", type=Path, nargs="+", required=True)
+    parser.add_argument("--transport-only", action="store_true", help="train on loaded transport samples only")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=40)
@@ -56,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    observations, actions, episodes = load_task_data(args.data)
+    observations, actions, episodes = load_task_data(args.data, transport_only=args.transport_only)
     print(
         f"samples={len(observations)} episodes={len(np.unique(episodes))} "
         f"obs={tuple(observations.shape)} actions={tuple(actions.shape)}",
@@ -84,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         "task_bc": {
             "data": [str(path) for path in args.data],
             "samples": int(len(observations)),
+            "transport_only": args.transport_only,
             "episodes": int(len(np.unique(episodes))),
             "bc_loss": float(result["bc_loss"]),
             "epochs": int(args.epochs),

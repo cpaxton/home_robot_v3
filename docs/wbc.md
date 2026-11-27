@@ -414,6 +414,9 @@ displacement during transport, minimum per-finger target force, and longest
 gap in bilateral target contact. Sustained contact loss (0.2 s) or a base
 that fails to settle aborts the transfer before placement. Rollout
 `used_teacher` flags identify which controller requested each saved action.
+`loaded_transport` flags select just the carry segment for
+`scripts/finetune_wbc_task_bc.py --transport-only`. Both teacher and policy
+rollouts include the matching expert labels when saved.
 
 ## 7. Troubleshooting
 

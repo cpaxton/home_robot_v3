@@ -637,8 +637,10 @@ def main(argv: list[str] | None = None) -> int:
     rollout_teacher_act: list[np.ndarray] = []
     rollout_requested_act: list[np.ndarray] = []
     rollout_used_teacher: list[bool] = []
+    rollout_loaded_transport: list[bool] = []
 
-    def action(*, use_teacher: bool = teacher_outside_transport) -> np.ndarray:
+    def action(*, loaded_transport: bool = False) -> np.ndarray:
+        use_teacher = args.teacher if loaded_transport else teacher_outside_transport
         obs_vec = wbc.encode(backend._observation())
         teacher_vec = None
         if use_teacher or args.save_rollout is not None:
@@ -664,6 +666,7 @@ def main(argv: list[str] | None = None) -> int:
             rollout_teacher_act.append(teacher_vec.copy())
             rollout_requested_act.append(exec_vec.copy())
             rollout_used_teacher.append(use_teacher)
+            rollout_loaded_transport.append(loaded_transport)
         return exec_vec
 
     source_revision = None
@@ -1053,7 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
             wbc,
             backend,
             env=env,
-            action_source=lambda: action(use_teacher=args.teacher),
+            action_source=lambda: action(loaded_transport=True),
             timeout_s=25.0,
             label="transport",
             teleport=False,
@@ -1236,6 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
                 teacher_actions=np.stack(rollout_teacher_act, axis=0),
                 requested_actions=np.stack(rollout_requested_act, axis=0),
                 used_teacher=np.asarray(rollout_used_teacher, dtype=bool),
+                loaded_transport=np.asarray(rollout_loaded_transport, dtype=bool),
                 observation_layout_version=np.asarray(OBSERVATION_LAYOUT_VERSION),
                 source_revision=np.asarray(source_revision or ""),
                 task_success=np.asarray([bool(summary.get("task_success", False))]),
