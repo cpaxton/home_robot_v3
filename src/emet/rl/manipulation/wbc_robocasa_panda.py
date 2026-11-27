@@ -140,13 +140,13 @@ class RoboCasaPandaBackend:
         self._arm_high = np.asarray([joint.position_limit[1] for joint in arm_joints])
         self._target_q: np.ndarray | None = None
 
-    def _initialize_sim(self) -> None:
+    def _initialize_sim(self, *, model_fingerprint: str | None = None) -> None:
         self.model = self.env.sim.model
         self.data = self.env.sim.data
         self.substeps = int(round(self.control_dt / float(self.model.opt.timestep)))
         if self.substeps < 1 or abs(self.substeps * float(self.model.opt.timestep) - self.control_dt) > 1e-9:
             raise ValueError("RoboCasa control_dt must be an integer number of simulation timesteps")
-        self.model_fingerprint = hashlib.sha256(self.env.sim.model.get_xml().encode()).hexdigest()[:16]
+        self.model_fingerprint = model_fingerprint or hashlib.sha256(self.env.sim.model.get_xml().encode()).hexdigest()[:16]
         gripper = self.profile.arms[0].gripper
         assert gripper is not None
         if resolve_body_name(self.model, self.profile.arms[0].ee_link, PANDAOMRON_EE_LINK_ALIASES) != _EE_BODY:

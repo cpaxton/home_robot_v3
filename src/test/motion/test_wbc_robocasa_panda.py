@@ -187,3 +187,48 @@ def test_loaded_base_speed_scale_reduces_the_contract_velocity_limits():
     np.testing.assert_allclose(backend._base_velocity_limits(), 0.45 * original_limits)
     backend.set_base_speed_scale(1.0)
     np.testing.assert_array_equal(backend._base_velocity_limits(), original_limits)
+
+
+def test_transport_snapshot_replays_physics_from_the_saved_state(tmp_path):
+    from types import SimpleNamespace
+
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("robosuite")
+    from robosuite.utils.binding_utils import MjSim
+
+    from emet.app.wbc_robocasa_snapshot import (
+        _ARRAYS,
+        _FIELDS,
+        load_transport_snapshot,
+        save_transport_snapshot,
+    )
+
+    sim = MjSim.from_xml_string(
+        '<mujoco><worldbody><geom type="plane" size="1 1 .1"/>'
+        '<body name="obj_main" pos="0 0 .2"><freejoint/>'
+        '<geom type="sphere" size=".05" mass="1"/></body></worldbody></mujoco>'
+    )
+    for _ in range(200):
+        sim.step()
+    sim.forward()
+    backend = SimpleNamespace(
+        model=sim.model, data=sim.data, model_fingerprint="scene", observe_contact=True,
+        **dict.fromkeys((*_FIELDS, *_ARRAYS)),
+    )
+    path = tmp_path / "carry.npz"
+    save_transport_snapshot(
+        path,
+        backend,
+        SimpleNamespace(_elapsed=1.0, horizon_s=180.0),
+        object_body="obj_main",
+        force_n=1.0,
+        scenario={"seed": 3},
+    )
+    restored, metadata = load_transport_snapshot(path)
+    assert metadata["scenario"] == {"seed": 3}
+    assert metadata["mujoco"] == mujoco.__version__
+    for _ in range(10):
+        sim.step()
+        restored.sim.step()
+        np.testing.assert_array_equal(restored.sim.data.qpos, sim.data.qpos)
+        np.testing.assert_array_equal(restored.sim.data.qvel, sim.data.qvel)

@@ -591,39 +591,61 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--json-out", type=Path, default=None, help="write structured episode summary JSON")
     parser.add_argument("--save-rollout", type=Path, default=None, help="save observations, expert labels, and requested actions as .npz")
+    snapshot_mode = parser.add_mutually_exclusive_group()
+    snapshot_mode.add_argument("--save-transport-state", type=Path, help="save the grasped carry handoff")
+    snapshot_mode.add_argument("--replay-transport-state", type=Path, help="run only transport from a saved handoff")
+    parser.add_argument("--replay-policy", choices=("both", "base", "arm"), default="both")
     args = parser.parse_args(argv)
+    if args.replay_policy != "both" and (args.replay_transport_state is None or args.teacher):
+        parser.error("--replay-policy base/arm requires policy replay")
+    paths = [args.json_out, args.save_rollout, args.save_transport_state, args.replay_transport_state]
+    resolved_paths = [
+        (Path(f"{path}.npz") if path == args.save_rollout and path.suffix != ".npz" else path).resolve()
+        for path in paths if path is not None
+    ]
+    if len(set(resolved_paths)) != len(resolved_paths):
+        parser.error("snapshot, summary and rollout paths must be distinct")
     if args.teleport_base and not args.teacher:
         parser.error("--teleport-base requires --teacher")
     if not 0.0 < args.transport_base_scale <= 1.0:
         parser.error("--transport-base-scale must be in (0, 1]")
     if args.save_rollout is not None and args.save_rollout.suffix != ".npz":
         args.save_rollout = Path(f"{args.save_rollout}.npz")
-    if args.json_out is not None and args.save_rollout is not None:
-        if args.json_out.resolve() == args.save_rollout.resolve():
-            parser.error("--json-out and --save-rollout must write to different files")
     teacher_outside_transport = args.teacher or args.policy_transport_only
     label_with_teacher = teacher_outside_transport or args.save_rollout is not None
 
-    import robocasa  # noqa: F401
-    import robosuite
-    from robosuite import load_part_controller_config
+    snapshot = None
+    if args.replay_transport_state is not None:
+        from emet.app.wbc_robocasa_snapshot import load_transport_snapshot
 
-    env = robosuite.make(
-        env_name=args.env_name,
-        robots="PandaOmron",
-        controller_configs=load_part_controller_config(default_controller="OSC_POSE"),
-        translucent_robot=False,
-        layout_and_style_ids=[[args.layout, args.style]],
-        has_offscreen_renderer=False,
-        render_camera=None,
-        ignore_done=True,
-        use_camera_obs=False,
-        control_freq=20,
-        obj_groups=args.obj_groups,
-        seed=args.seed,
-    )
+        env, snapshot = load_transport_snapshot(args.replay_transport_state)
+        args.object_body = snapshot["object_body"]
+        args.observe_contact = snapshot.get("observe_contact", args.observe_contact)
+        args.grasp_force_n = snapshot["force_n"]
+        args.transport_base_scale = snapshot["controller"]["_base_speed_scale"]
+    else:
+        import robocasa  # noqa: F401
+        import robosuite
+        from robosuite import load_part_controller_config
+
+        env = robosuite.make(
+            env_name=args.env_name,
+            robots="PandaOmron",
+            controller_configs=load_part_controller_config(default_controller="OSC_POSE"),
+            translucent_robot=False,
+            layout_and_style_ids=[[args.layout, args.style]],
+            has_offscreen_renderer=False,
+            render_camera=None,
+            ignore_done=True,
+            use_camera_obs=False,
+            control_freq=20,
+            obj_groups=args.obj_groups,
+            seed=args.seed,
+        )
     backend = RoboCasaPandaBackend(env, base_backoff=0.45, target_mode="offset", observe_contact=args.observe_contact)
     horizon_s = max(180.0, args.steps * 0.05)
+    if snapshot is not None:
+        horizon_s = snapshot.get("horizon_s", horizon_s)
     wbc = WbcGymEnv(
         backend,
         horizon_s=horizon_s,
@@ -645,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
         use_teacher = args.teacher if loaded_transport else teacher_outside_transport
         obs_vec = wbc.encode(backend._observation())
         teacher_vec = None
-        if use_teacher or args.save_rollout is not None:
+        if use_teacher or args.save_rollout is not None or args.replay_policy != "both":
             teacher_vec = np.asarray(backend.teacher_action(), dtype=np.float32)
         if use_teacher:
             assert teacher_vec is not None
@@ -663,6 +685,13 @@ def main(argv: list[str] | None = None) -> int:
                     .numpy()
                     .astype(np.float32)
                 )
+        if loaded_transport and args.replay_policy != "both":
+            assert teacher_vec is not None
+            base_end = backend.profile.base.action_dim
+            if args.replay_policy == "base":
+                exec_vec[base_end:] = teacher_vec[base_end:]
+            else:
+                exec_vec[:base_end] = teacher_vec[:base_end]
         if args.save_rollout is not None and teacher_vec is not None:
             rollout_obs.append(obs_vec.copy())
             rollout_teacher_act.append(teacher_vec.copy())
@@ -707,11 +736,66 @@ def main(argv: list[str] | None = None) -> int:
         "failure_stage": "incomplete",
     }
 
+    scenario_fields = ("env_name", "layout", "style", "obj_groups", "seed", "teleport_base")
+
+    def run_transport() -> bool:
+        stages["transport"] = _run_base(
+            wbc,
+            backend,
+            env=env,
+            action_source=lambda: action(loaded_transport=True),
+            timeout_s=25.0,
+            label="transport",
+            teleport=False,
+            carried_object=args.object_body,
+            carry_force_n=args.grasp_force_n,
+        )
+        carried, _ = _body_pose(env, args.object_body)
+        carried_left, carried_right = backend.finger_target_forces(_resolve_body(env, args.object_body))
+        print(
+            f"transport_check: object={np.round(carried, 3).tolist()} "
+            f"left_N={carried_left:.2f} right_N={carried_right:.2f}",
+            flush=True,
+        )
+        summary["post_transport_left_N"] = round(float(carried_left), 3)
+        summary["post_transport_right_N"] = round(float(carried_right), 3)
+        transport = stages["transport"]
+        transport["base_speed_scale"] = args.transport_base_scale
+        transport["controller"] = "privileged_teacher" if args.teacher else f"wbc_policy_{args.replay_policy}"
+        if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "lost_bilateral_contact"
+            print("TRANSPORT FAILED: bilateral target contact was lost", flush=True)
+            return False
+        if not transport["settled"] or transport["terminated"] or transport["truncated"]:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "base_did_not_settle"
+            print("TRANSPORT FAILED: loaded base did not settle at the destination", flush=True)
+            return False
+
+        return True
+
     try:
         if not args.teacher:
             trainer, _ = WbcPPO.load(args.checkpoint, pandaomron_sim_profile(), device=args.device)
             policy = trainer.policy
             device = str(trainer.device)
+        if snapshot is not None:
+            from emet.app.wbc_robocasa_snapshot import restore_transport_controller
+
+            restore_transport_controller(backend, wbc, snapshot)
+            for field in scenario_fields:
+                summary.pop(field)
+            summary.update(snapshot.get("scenario", {}))
+            summary["task_success"] = None
+            summary["evaluation_scope"] = "loaded_transport_replay"
+            summary["transport_snapshot"] = str(args.replay_transport_state)
+            summary["model_fingerprint"] = backend.model_fingerprint
+            success = run_transport()
+            summary["transport_success"] = success
+            if success:
+                summary["failure_stage"] = None
+            return 0 if success else 1
         wbc.reset(seed=args.seed)
         lang = env.get_ep_meta().get("lang", "")
         object_pos, _ = _body_pose(env, args.object_body)
@@ -1054,46 +1138,26 @@ def main(argv: list[str] | None = None) -> int:
         backend.set_world_base_target(tuple(float(v) for v in place_base_target))
         wbc.hold_base = False
         wbc._observation = backend._observation()
-        stages["transport"] = _run_base(
-            wbc,
-            backend,
-            env=env,
-            action_source=lambda: action(loaded_transport=True),
-            timeout_s=25.0,
-            label="transport",
-            teleport=False,
-            carried_object=args.object_body,
-            carry_force_n=args.grasp_force_n,
-        )
+        if args.save_transport_state is not None:
+            from emet.app.wbc_robocasa_snapshot import save_transport_snapshot
+
+            save_transport_snapshot(
+                args.save_transport_state,
+                backend,
+                wbc,
+                object_body=args.object_body,
+                force_n=args.grasp_force_n,
+                scenario={field: summary[field] for field in scenario_fields},
+            )
+        summary["transport_success"] = run_transport()
+        if not summary["transport_success"]:
+            return 1
         backend.set_base_target(None)
         backend.set_base_speed_scale(1.0)
         backend.hold_ee_in_base_frame(False)
         backend.reanchor_origin()
         wbc.hold_base = True
         wbc._observation = backend._observation()
-
-        carried, _ = _body_pose(env, args.object_body)
-        carried_left, carried_right = backend.finger_target_forces(resolved_object)
-        print(
-            f"transport_check: object={np.round(carried, 3).tolist()} "
-            f"left_N={carried_left:.2f} right_N={carried_right:.2f}",
-            flush=True,
-        )
-        summary["post_transport_left_N"] = round(float(carried_left), 3)
-        summary["post_transport_right_N"] = round(float(carried_right), 3)
-        transport = stages["transport"]
-        transport["base_speed_scale"] = args.transport_base_scale
-        transport["controller"] = "privileged_teacher" if args.teacher else "wbc_policy"
-        if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
-            summary["failure_stage"] = "transport"
-            summary["transport_failure"] = "lost_bilateral_contact"
-            print("TRANSPORT FAILED: bilateral target contact was lost", flush=True)
-            return 1
-        if not transport["settled"] or transport["terminated"] or transport["truncated"]:
-            summary["failure_stage"] = "transport"
-            summary["transport_failure"] = "base_did_not_settle"
-            print("TRANSPORT FAILED: loaded base did not settle at the destination", flush=True)
-            return 1
 
         # Stage 4: move to preplace, then into place & release.
         T_eef_now = _body_T(env, "gripper0_right_eef")
@@ -1245,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
                 loaded_transport=np.asarray(rollout_loaded_transport, dtype=bool),
                 observation_layout_version=np.asarray(OBSERVATION_LAYOUT_VERSION),
                 source_revision=np.asarray(source_revision or ""),
+                transport_replay=np.asarray(snapshot is not None),
+                transport_success=np.asarray([bool(summary.get("transport_success", False))]),
                 task_success=np.asarray([bool(summary.get("task_success", False))]),
             )
 

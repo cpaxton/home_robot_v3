@@ -419,6 +419,24 @@ that fails to settle aborts the transfer before placement. Rollout
 `scripts/finetune_wbc_task_bc.py --transport-only`. Both teacher and policy
 rollouts include the matching expert labels when saved.
 
+To compare controllers from the same physical grasp, save the loaded handoff
+and replay just the transport segment. Snapshots carry a compiled MuJoCo scene,
+its integration state, and the controller targets. They require the same MuJoCo
+version and can be large. Replay reports `transport_success`.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --teacher --observe-contact \
+  --obj-groups can --save-transport-state /tmp/panda-carry-start.npz
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place \
+  --replay-transport-state /tmp/panda-carry-start.npz --checkpoint /path/to/policy.pt \
+  --save-rollout /tmp/carry-actor-labels.npz --json-out /tmp/carry-replay.json
+```
+
+Use `--teacher` for the replay reference, or `--replay-policy base` and
+`--replay-policy arm` to run the policy on only those channels while the
+teacher controls the others. Use a separate saved grasp to evaluate a
+checkpoint trained from replay labels.
+
 ## 7. Troubleshooting
 
 - **Hard cases look wrong:** check `reached`; place failures can carry a
