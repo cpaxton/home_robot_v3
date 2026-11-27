@@ -121,7 +121,7 @@ class RoboCasaPandaBackend:
         self._base_step = np.asarray((0.05, 0.05, 0.10), dtype=np.float64)
         self._base_jnt = np.zeros(3, dtype=int)
         self._base_stiction_ctrl = np.zeros(3, dtype=np.float64)
-        self._teacher_base_speed_scale = 1.0
+        self._base_speed_scale = 1.0
         self._target_torso = float(_READY_TORSO)
         self._ee_in_base_T: np.ndarray | None = None
         self._grip_command = np.asarray((0.04, -0.04))
@@ -286,11 +286,14 @@ class RoboCasaPandaBackend:
         self._ee_in_base_T = np.linalg.inv(base_world) @ ee_world
 
     def set_base_speed_scale(self, scale: float) -> None:
-        """Scale the teacher's planar base speed limits (e.g. gentler loaded transport)."""
+        """Scale the planar base speed limits for controller requests and the teacher."""
         value = float(scale)
         if not np.isfinite(value) or value <= 0.0:
             raise ValueError("base speed scale must be positive and finite")
-        self._teacher_base_speed_scale = value
+        self._base_speed_scale = min(value, 1.0)
+
+    def _base_velocity_limits(self) -> np.ndarray:
+        return np.asarray(self.profile.base.velocity_limits, dtype=np.float64) * self._base_speed_scale
 
     def set_torso_target(self, height: float) -> None:
         """Set the torso lift target in meters within ``[0.0, 0.34]``."""
@@ -465,7 +468,7 @@ class RoboCasaPandaBackend:
         self.env.sim.forward()
         self._base_command[:] = 0.0
         self._ee_in_base_T = None
-        self._teacher_base_speed_scale = 1.0
+        self._base_speed_scale = 1.0
         self._target_torso = float(_READY_TORSO)
         self.set_gripper(True, force=False)
         self._elapsed = 0.0
@@ -512,7 +515,7 @@ class RoboCasaPandaBackend:
         base = np.asarray(command.base_velocity, dtype=np.float64).reshape(-1)
         if base.shape != (3,) or not np.isfinite(base).all():
             raise ValueError("RoboCasaPandaBackend requires a finite three-axis base velocity")
-        limits = np.asarray(self.profile.base.velocity_limits, dtype=np.float64)
+        limits = self._base_velocity_limits()
         desired_base = np.clip(base, -limits, limits)
         self._base_command = self._base_command + np.clip(
             desired_base - self._base_command, -self._base_step, self._base_step
@@ -737,7 +740,7 @@ class RoboCasaPandaBackend:
                 self._teacher_phase = "base"
                 forward = dx * np.cos(base[2]) + dy * np.sin(base[2])
                 lateral = -dx * np.sin(base[2]) + dy * np.cos(base[2])
-                limits = np.asarray(self.profile.base.velocity_limits, dtype=np.float64) * self._teacher_base_speed_scale
+                limits = self._base_velocity_limits()
                 base_velocity = (
                     float(np.clip(1.5 * forward, -limits[0], limits[0])) if abs(forward) > 0.01 else 0.0,
                     float(np.clip(1.5 * lateral, -limits[1], limits[1])) if abs(lateral) > 0.01 else 0.0,

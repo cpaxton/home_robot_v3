@@ -409,7 +409,8 @@ MUJOCO_GL=egl uv run emet wbc-robocasa pick-place \
   --obj-groups can --json-out /tmp/panda-carry.json --save-rollout /tmp/panda-carry.npz
 ```
 
-The loaded-transport stage reports the sampled base path length, object XY
+The loaded-transport speed limit applies to both teacher and policy requests.
+The stage reports the sampled base path length, object XY
 displacement during transport, minimum per-finger target force, and longest
 gap in bilateral target contact. Sustained contact loss (0.2 s) or a base
 that fails to settle aborts the transfer before placement. Rollout

@@ -594,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.teleport_base and not args.teacher:
         parser.error("--teleport-base requires --teacher")
+    if not 0.0 < args.transport_base_scale <= 1.0:
+        parser.error("--transport-base-scale must be in (0, 1]")
     if args.save_rollout is not None and args.save_rollout.suffix != ".npz":
         args.save_rollout = Path(f"{args.save_rollout}.npz")
     if args.json_out is not None and args.save_rollout is not None:
@@ -1080,6 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
         summary["post_transport_left_N"] = round(float(carried_left), 3)
         summary["post_transport_right_N"] = round(float(carried_right), 3)
         transport = stages["transport"]
+        transport["base_speed_scale"] = args.transport_base_scale
         transport["controller"] = "privileged_teacher" if args.teacher else "wbc_policy"
         if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
             summary["failure_stage"] = "transport"

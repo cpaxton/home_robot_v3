@@ -177,3 +177,13 @@ def test_loaded_base_distinguishes_brief_contact_loss_from_a_drop(
     assert retention["object_xy_displacement_m"] == pytest.approx(0.3)
     assert retention["longest_bilateral_contact_gap_s"] == pytest.approx(expected_gap)
     assert retention["lost_contact"] is lost_contact
+
+
+
+def test_loaded_base_speed_scale_reduces_the_contract_velocity_limits():
+    backend = RoboCasaPandaBackend(None)
+    original_limits = backend._base_velocity_limits()
+    backend.set_base_speed_scale(0.45)
+    np.testing.assert_allclose(backend._base_velocity_limits(), 0.45 * original_limits)
+    backend.set_base_speed_scale(1.0)
+    np.testing.assert_array_equal(backend._base_velocity_limits(), original_limits)
