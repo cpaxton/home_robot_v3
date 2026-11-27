@@ -417,6 +417,7 @@ def _run_base(
     settle_steps: int = 4,
     teleport: bool = False,
     carried_object: str | None = None,
+    carry_force_n: float = 1.0,
 ) -> dict[str, Any]:
     if teleport and carried_object is None and backend.teleport_base_target():
         print(
@@ -433,22 +434,37 @@ def _run_base(
     limit = int(round(timeout_s / wbc.control_dt))
     target = np.asarray(backend._target_base, dtype=np.float64)
     resolved_carried = _resolve_body(env, carried_object) if carried_object is not None else None
+    previous_xy = np.asarray(backend._base_pose()[:2], dtype=np.float64)
+    base_path_m = 0.0
+    object_start = _body_pose(env, resolved_carried)[0].copy() if resolved_carried is not None else None
+    minimum_forces = np.full(2, np.inf)
+    contact_gap_steps = longest_gap_steps = 0
+    # Allow brief load redistribution during starts and turns.
+    contact_loss_limit = max(1, int(np.ceil(0.2 / wbc.control_dt)))
     while steps < limit:
         _, _, terminated, truncated, _ = wbc.step(action_source())
         base = np.asarray(backend._base_pose(), dtype=np.float64)
+        base_path_m += float(np.linalg.norm(base[:2] - previous_xy))
+        previous_xy = base[:2]
         xy_error = float(np.linalg.norm(base[:2] - target[:2]))
         yaw_error = abs(float(np.arctan2(np.sin(base[2] - target[2]), np.cos(base[2] - target[2]))))
         error = max(xy_error, 0.25 * yaw_error)
         good = good + 1 if error <= tolerance_m else 0
         steps += 1
-        if resolved_carried is not None and steps % 20 == 0:
-            carried_pos, _ = _body_pose(env, resolved_carried)
+        if resolved_carried is not None:
             left_n, right_n = backend.finger_target_forces(resolved_carried)
-            print(
-                f"{label}: step={steps} xy_err={xy_error:.3f} yaw_err={yaw_error:.3f} "
-                f"object={np.round(carried_pos, 3).tolist()} left_N={left_n:.2f} right_N={right_n:.2f}",
-                flush=True,
-            )
+            minimum_forces = np.minimum(minimum_forces, (left_n, right_n))
+            contact_gap_steps = contact_gap_steps + 1 if min(left_n, right_n) < carry_force_n else 0
+            longest_gap_steps = max(longest_gap_steps, contact_gap_steps)
+            if contact_gap_steps >= contact_loss_limit:
+                break
+            if steps % 20 == 0:
+                carried_pos, _ = _body_pose(env, resolved_carried)
+                print(
+                    f"{label}: step={steps} xy_err={xy_error:.3f} yaw_err={yaw_error:.3f} "
+                    f"object={np.round(carried_pos, 3).tolist()} left_N={left_n:.2f} right_N={right_n:.2f}",
+                    flush=True,
+                )
         if good >= settle_steps or terminated or truncated:
             break
     print(
@@ -458,15 +474,25 @@ def _run_base(
         flush=True,
     )
 
-    return {
+    result: dict[str, Any] = {
         "steps": steps,
+        "base_path_m": base_path_m,
         "xy_error_m": xy_error if steps else None,
         "yaw_error_rad": yaw_error if steps else None,
         "settled": good >= settle_steps,
         "terminated": terminated,
         "truncated": truncated,
-        "timed_out": good < settle_steps and not (terminated or truncated),
+        "timed_out": steps >= limit and good < settle_steps and not (terminated or truncated),
     }
+    if resolved_carried is not None and object_start is not None:
+        object_end, _ = _body_pose(env, resolved_carried)
+        result["retention"] = {
+            "object_xy_displacement_m": float(np.linalg.norm(object_end[:2] - object_start[:2])),
+            "minimum_finger_force_n": minimum_forces.tolist() if steps else None,
+            "longest_bilateral_contact_gap_s": longest_gap_steps * wbc.control_dt,
+            "lost_contact": longest_gap_steps >= contact_loss_limit,
+        }
+    return result
 
 
 def _run_until(
@@ -524,7 +550,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-standoff", type=float, default=0.55)
     parser.add_argument("--place-standoff", type=float, default=0.58)
     parser.add_argument("--observe-contact", action="store_true", help="include wrist and finger measurements in WBC inputs")
-    parser.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
+    controller_mode = parser.add_mutually_exclusive_group()
+    controller_mode.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
+    controller_mode.add_argument(
+        "--policy-transport-only",
+        action="store_true",
+        help="use the checkpoint during loaded base transport and the privileged teacher for other stages",
+    )
     parser.add_argument("--teleport-base", action="store_true", help="teacher-only: snap unloaded base approach")
     parser.add_argument("--grasp-z-offset", type=float, default=0.02, help="EEF offset above object center in offset mode")
     parser.add_argument(
@@ -567,7 +599,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out is not None and args.save_rollout is not None:
         if args.json_out.resolve() == args.save_rollout.resolve():
             parser.error("--json-out and --save-rollout must write to different files")
-    label_with_teacher = args.teacher or args.save_rollout is not None
+    teacher_outside_transport = args.teacher or args.policy_transport_only
+    label_with_teacher = teacher_outside_transport or args.save_rollout is not None
 
     import robocasa  # noqa: F401
     import robosuite
@@ -603,13 +636,14 @@ def main(argv: list[str] | None = None) -> int:
     rollout_obs: list[np.ndarray] = []
     rollout_teacher_act: list[np.ndarray] = []
     rollout_requested_act: list[np.ndarray] = []
+    rollout_used_teacher: list[bool] = []
 
-    def action() -> np.ndarray:
+    def action(*, use_teacher: bool = teacher_outside_transport) -> np.ndarray:
         obs_vec = wbc.encode(backend._observation())
         teacher_vec = None
-        if label_with_teacher:
+        if use_teacher or args.save_rollout is not None:
             teacher_vec = np.asarray(backend.teacher_action(), dtype=np.float32)
-        if args.teacher:
+        if use_teacher:
             assert teacher_vec is not None
             exec_vec = teacher_vec
         else:
@@ -629,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             rollout_obs.append(obs_vec.copy())
             rollout_teacher_act.append(teacher_vec.copy())
             rollout_requested_act.append(exec_vec.copy())
+            rollout_used_teacher.append(use_teacher)
         return exec_vec
 
     source_revision = None
@@ -641,6 +676,12 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, subprocess.CalledProcessError):
             pass
 
+    controller = "wbc_policy"
+    if args.teacher:
+        controller = "privileged_teacher"
+    elif args.policy_transport_only:
+        controller = "wbc_policy_transport_only"
+
     stages: dict[str, Any] = {}
     summary: dict[str, Any] = {
         "source_revision": source_revision,
@@ -652,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
         "style": args.style,
         "obj_groups": args.obj_groups,
         "seed": args.seed,
-        "controller": "privileged_teacher" if args.teacher else "wbc_policy",
+        "controller": controller,
         "checkpoint": None if args.teacher else str(args.checkpoint),
         "target_source": "privileged_gt_metadata",
         "teleport_base": bool(args.teleport_base),
@@ -1012,11 +1053,12 @@ def main(argv: list[str] | None = None) -> int:
             wbc,
             backend,
             env=env,
-            action_source=action,
+            action_source=lambda: action(use_teacher=args.teacher),
             timeout_s=25.0,
             label="transport",
             teleport=False,
             carried_object=args.object_body,
+            carry_force_n=args.grasp_force_n,
         )
         backend.set_base_target(None)
         backend.set_base_speed_scale(1.0)
@@ -1034,9 +1076,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         summary["post_transport_left_N"] = round(float(carried_left), 3)
         summary["post_transport_right_N"] = round(float(carried_right), 3)
-        if carried_left < 0.5 and carried_right < 0.5:
+        transport = stages["transport"]
+        transport["controller"] = "privileged_teacher" if args.teacher else "wbc_policy"
+        if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
             summary["failure_stage"] = "transport"
-            print("TRANSPORT FAILED: object slipped out during base transport", flush=True)
+            summary["transport_failure"] = "lost_bilateral_contact"
+            print("TRANSPORT FAILED: bilateral target contact was lost", flush=True)
+            return 1
+        if not transport["settled"] or transport["terminated"] or transport["truncated"]:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "base_did_not_settle"
+            print("TRANSPORT FAILED: loaded base did not settle at the destination", flush=True)
             return 1
 
         # Stage 4: move to preplace, then into place & release.
@@ -1185,6 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
                 observations=np.stack(rollout_obs, axis=0),
                 teacher_actions=np.stack(rollout_teacher_act, axis=0),
                 requested_actions=np.stack(rollout_requested_act, axis=0),
+                used_teacher=np.asarray(rollout_used_teacher, dtype=bool),
                 observation_layout_version=np.asarray(OBSERVATION_LAYOUT_VERSION),
                 source_revision=np.asarray(source_revision or ""),
                 task_success=np.asarray([bool(summary.get("task_success", False))]),

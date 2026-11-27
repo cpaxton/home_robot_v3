@@ -131,3 +131,49 @@ def test_topdown_grasp_planner_slices_8_vertex_box_and_aligns_eef_x_to_narrow_ax
     eef_x = np.array([np.cos(grasp_yaw), np.sin(grasp_yaw)])
     minor_axis = rot_z[:2, 1]
     assert abs(float(np.dot(eef_x, minor_axis))) > 0.98
+
+
+@pytest.mark.parametrize(
+    ("forces", "expected_gap", "lost_contact"),
+    [
+        ([(2.0, 2.0), (0.0, 2.0)] + [(2.0, 2.0)] * 4, 0.05, False),
+        ([(0.0, 2.0)] * 6, 0.2, True),
+    ],
+)
+def test_loaded_base_distinguishes_brief_contact_loss_from_a_drop(
+    monkeypatch, forces, expected_gap, lost_contact
+):
+    from emet.app import wbc_robocasa_pick_place as runner
+
+    class Plant:
+        _target_base = (0.3, 0.0, 0.0)
+        step_count = 0
+        control_dt = 0.05
+
+        def step(self, action):
+            self.step_count += 1
+            return None, 0.0, False, False, {}
+
+        def _base_pose(self):
+            return min(self.step_count * 0.1, 0.3), 0.0, 0.0
+
+        def finger_target_forces(self, body):
+            assert body == "carried"
+            return forces[self.step_count - 1]
+
+    plant = Plant()
+    monkeypatch.setattr(runner, "_resolve_body", lambda env, name: "carried")
+    monkeypatch.setattr(runner, "_body_pose", lambda env, name: (np.array(plant._base_pose()), None))
+
+    result = runner._run_base(
+        plant, plant, env=None, action_source=lambda: None, timeout_s=0.3, label="transport", carried_object="obj_main"
+    )
+
+    assert result["base_path_m"] == pytest.approx(0.3)
+    assert result["settled"] is not lost_contact
+    assert not result["timed_out"]
+    assert result["steps"] == (4 if lost_contact else 6)
+    retention = result["retention"]
+    assert retention["object_xy_displacement_m"] == pytest.approx(0.3)
+    assert retention["longest_bilateral_contact_gap_s"] == pytest.approx(expected_gap)
+    assert retention["lost_contact"] is lost_contact

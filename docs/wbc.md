@@ -398,6 +398,23 @@ MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --teacher --obj-groups can --j
 MUJOCO_GL=egl uv run emet wbc-robocasa sweep --teacher --episodes 1 --save-data --output /tmp/panda-cabinet-sweep
 ```
 
+To isolate learned loaded transport, use a WBC checkpoint for the base and
+arm during the carry segment, with the privileged teacher handling approach,
+grasp, lift, and placement. The torso and gripper remain scripted, and task
+targets and target-contact qualification use simulator geometry.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place \
+  --policy-transport-only --observe-contact --checkpoint /path/to/carry-policy.pt \
+  --obj-groups can --json-out /tmp/panda-carry.json --save-rollout /tmp/panda-carry.npz
+```
+
+The loaded-transport stage reports the sampled base path length, object XY
+displacement during transport, minimum per-finger target force, and longest
+gap in bilateral target contact. Sustained contact loss (0.2 s) or a base
+that fails to settle aborts the transfer before placement. Rollout
+`used_teacher` flags identify which controller requested each saved action.
+
 ## 7. Troubleshooting
 
 - **Hard cases look wrong:** check `reached`; place failures can carry a
