@@ -491,7 +491,12 @@ def test_ppo_odd_total_steps_are_consumed():
     env.close()
 
 
-def test_base_only_pretraining_preserves_non_base_action_outputs():
+@pytest.mark.parametrize(
+    ("options", "changed", "preserved"),
+    [({"base_action_dim": 3}, slice(0, 3), slice(3, 6)),
+     ({"action_slice": slice(2, 4)}, slice(2, 4), [0, 1, 4, 5])],
+)
+def test_channel_pretraining_preserves_other_action_outputs(options, changed, preserved):
     policy = WbcActorCritic(5, 6, hidden=8)
     trainer = WbcPPO(policy, WbcPPOConfig(hidden=8), device="cpu")
     observations = np.random.default_rng(0).normal(size=(16, 5)).astype(np.float32)
@@ -503,9 +508,9 @@ def test_base_only_pretraining_preserves_non_base_action_outputs():
         np.full((16, 6), 0.9, dtype=np.float32),
         epochs=3,
         batch_size=4,
-        base_action_dim=3,
+        **options,
     )
     with torch.no_grad():
         after = policy.deterministic_action(inputs)
-    assert torch.equal(before[:, 3:], after[:, 3:])
-    assert not torch.equal(before[:, :3], after[:, :3])
+    assert torch.equal(before[:, preserved], after[:, preserved])
+    assert not torch.equal(before[:, changed], after[:, changed])

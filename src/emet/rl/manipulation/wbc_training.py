@@ -286,6 +286,7 @@ class WbcPPO:
         batch_size: int = 64,
         learning_rate: float = 1e-3,
         base_action_dim: int | None = None,
+        action_slice: slice | None = None,
     ) -> dict[str, float]:
         """Behavior-clone a privileged teacher into the contract actor.
 
@@ -308,17 +309,21 @@ class WbcPPO:
             raise ValueError("invalid teacher pretraining batch/learning rate")
         obs = torch.as_tensor(observations, dtype=torch.float32, device=self.device)
         target = torch.as_tensor(actions, dtype=torch.float32, device=self.device).clamp(-1.0, 1.0)
+        if base_action_dim is not None:
+            if action_slice is not None or not 1 <= base_action_dim <= self.policy.action_size:
+                raise ValueError("base_action_dim must select a valid prefix of actor outputs")
+            action_slice = slice(0, base_action_dim)
         actor = self.policy.actor
-        if base_action_dim is None:
+        if action_slice is None:
             parameters = list(actor.parameters())
         else:
-            if not 1 <= base_action_dim <= self.policy.action_size:
-                raise ValueError("base_action_dim must select at least one actor output")
             final_layer = actor[-1]
             parameters = list(final_layer.parameters())
             with torch.no_grad():
                 features = actor[:-1](obs)
-            target = target[:, :base_action_dim]
+            target = target[:, action_slice]
+            if target.shape[1] == 0:
+                raise ValueError("action_slice must select at least one actor output")
         optimizer = torch.optim.Adam(parameters, lr=learning_rate)
         losses = []
         for _ in range(epochs):
@@ -327,10 +332,10 @@ class WbcPPO:
                 index = permutation[start : start + batch_size]
                 if len(index) < 2:
                     continue
-                if base_action_dim is None:
+                if action_slice is None:
                     logits = actor(obs[index])
                 else:
-                    logits = final_layer(features[index])[:, :base_action_dim]
+                    logits = final_layer(features[index])[:, action_slice]
                 prediction = torch.tanh(logits)
                 loss = ((prediction - target[index]) ** 2).mean()
                 if not torch.isfinite(loss):

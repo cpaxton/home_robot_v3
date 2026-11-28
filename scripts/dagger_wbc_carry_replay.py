@@ -2,7 +2,7 @@
 # Copyright (c) Chris Paxton 2026
 # Licensed under the Apache License, Version 2.0.
 
-"""Train PandaOmron base actions on actor-visited, saved-grasp carry states."""
+"""Train selected PandaOmron actions on actor-visited, saved-grasp carry states."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=160)
+    parser.add_argument("--channel", choices=("base", "arm"), default="base")
     parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args()
     paths = [path.resolve() for path in (*args.train_state, *args.eval_state)]
@@ -61,16 +62,16 @@ def main() -> int:
     data = batch(args.train_state, "teacher", ["--teacher"])
     current = args.checkpoint
     for iteration in range(1, args.rounds + 1):
-        data += batch(args.train_state, f"round-{iteration}-collect", ["--replay-policy", "base", "--checkpoint", str(current)])
+        data += batch(args.train_state, f"round-{iteration}-collect", ["--replay-policy", args.channel, "--checkpoint", str(current)])
         current = args.output / f"round-{iteration}.pt"
         subprocess.run(
-            [sys.executable, str(repo / "scripts/finetune_wbc_task_bc.py"), "--transport-only", "--base-only",
+            [sys.executable, str(repo / "scripts/finetune_wbc_task_bc.py"), "--transport-only", f"--{args.channel}-only",
              "--data", *map(str, data), "--checkpoint", str(args.checkpoint), "--output", str(current),
              "--epochs", str(args.epochs), "--batch-size", "64", "--learning-rate", "0.003"],
             env=env, check=True,
         )
     evaluation = (*args.train_state, *args.eval_state)
-    batch(evaluation, "final-base", ["--replay-policy", "base", "--checkpoint", str(current)])
+    batch(evaluation, f"final-{args.channel}", ["--replay-policy", args.channel, "--checkpoint", str(current)])
     batch(evaluation, "final-both", ["--checkpoint", str(current)])
     return 0
 

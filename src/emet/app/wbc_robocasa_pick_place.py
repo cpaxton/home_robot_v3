@@ -405,6 +405,52 @@ def _ramp_ee(
     return steps
 
 
+class _CarryGuard:
+    """Monitor a previously confirmed grasp with robot feedback."""
+
+    def __init__(self, observation, *, force_n: float, control_dt: float) -> None:
+        gripper = observation.arms[0].gripper
+        assert gripper is not None
+        self.initial_gap = abs(gripper.position[0] - gripper.position[1])
+        self.force_n = force_n
+        self.control_dt = control_dt
+        self.bad_steps = 0
+        self.paused_steps = 0
+        self.peak_wrist_error_m = 0.0
+        self.minimum_finger_force_n = float("inf")
+        self.reason: str | None = None
+
+    def update(self, observation) -> str | None:
+        arm = observation.arms[0]
+        gripper = arm.gripper
+        assert gripper is not None and arm.ee_target is not None
+        force = min(gripper.force, default=0.0)
+        gap = abs(gripper.position[0] - gripper.position[1])
+        error = float(np.linalg.norm(np.asarray(arm.ee_pose[:3]) - arm.ee_target[:3]))
+        angle = float((Rotation.from_quat(arm.ee_target[3:]) * Rotation.from_quat(arm.ee_pose[3:]).inv()).magnitude())
+        self.peak_wrist_error_m = max(self.peak_wrist_error_m, error)
+        self.minimum_finger_force_n = min(self.minimum_finger_force_n, force)
+        last_reason = self.reason
+        suspect_grasp = force < self.force_n or gap < self.initial_gap - 0.004
+        if suspect_grasp:
+            self.reason = "suspected_slip"
+        elif error > 0.05 or angle > 0.25:
+            self.reason = "wrist_tracking_error"
+        else:
+            self.reason = None
+        if self.reason is None:
+            self.bad_steps = 0
+        else:
+            self.bad_steps = self.bad_steps + 1 if self.reason == last_reason else 1
+        self.paused_steps += int(self.reason is not None)
+        return self.reason
+
+    @property
+    def should_abort(self) -> bool:
+        limit_s = 0.2 if self.reason == "suspected_slip" else 1.0
+        return self.bad_steps >= int(np.ceil(limit_s / self.control_dt))
+
+
 def _run_base(
     wbc: WbcGymEnv,
     backend: RoboCasaPandaBackend,
@@ -418,6 +464,7 @@ def _run_base(
     teleport: bool = False,
     carried_object: str | None = None,
     carry_force_n: float = 1.0,
+    carry_guard: _CarryGuard | None = None,
 ) -> dict[str, Any]:
     if teleport and carried_object is None and backend.teleport_base_target():
         print(
@@ -456,7 +503,7 @@ def _run_base(
             minimum_forces = np.minimum(minimum_forces, (left_n, right_n))
             contact_gap_steps = contact_gap_steps + 1 if min(left_n, right_n) < carry_force_n else 0
             longest_gap_steps = max(longest_gap_steps, contact_gap_steps)
-            if contact_gap_steps >= contact_loss_limit:
+            if carry_guard is None and contact_gap_steps >= contact_loss_limit:
                 break
             if steps % 20 == 0:
                 carried_pos, _ = _body_pose(env, resolved_carried)
@@ -465,6 +512,10 @@ def _run_base(
                     f"object={np.round(carried_pos, 3).tolist()} left_N={left_n:.2f} right_N={right_n:.2f}",
                     flush=True,
                 )
+        if carry_guard is not None and carry_guard.reason is not None:
+            good = 0
+            if carry_guard.should_abort:
+                break
         if good >= settle_steps or terminated or truncated:
             break
     print(
@@ -551,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--place-standoff", type=float, default=0.58)
     parser.add_argument("--observe-contact", action="store_true", help="include wrist and finger measurements in WBC inputs")
     controller_mode = parser.add_mutually_exclusive_group()
+    controller_mode.add_argument("--feedback-carry", action="store_true", help="use guarded robot feedback for loaded transport")
     controller_mode.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
     controller_mode.add_argument(
         "--policy-transport-only",
@@ -596,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     snapshot_mode.add_argument("--replay-transport-state", type=Path, help="run only transport from a saved handoff")
     parser.add_argument("--replay-policy", choices=("both", "base", "arm"), default="both")
     args = parser.parse_args(argv)
-    if args.replay_policy != "both" and (args.replay_transport_state is None or args.teacher):
+    if args.replay_policy != "both" and (args.replay_transport_state is None or args.teacher or args.feedback_carry):
         parser.error("--replay-policy base/arm requires policy replay")
     paths = [args.json_out, args.save_rollout, args.save_transport_state, args.replay_transport_state]
     resolved_paths = [
@@ -611,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--transport-base-scale must be in (0, 1]")
     if args.save_rollout is not None and args.save_rollout.suffix != ".npz":
         args.save_rollout = Path(f"{args.save_rollout}.npz")
-    teacher_outside_transport = args.teacher or args.policy_transport_only
+    teacher_outside_transport = args.teacher or args.policy_transport_only or args.feedback_carry
     label_with_teacher = teacher_outside_transport or args.save_rollout is not None
 
     snapshot = None
@@ -642,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
             obj_groups=args.obj_groups,
             seed=args.seed,
         )
+    args.observe_contact = args.observe_contact or args.feedback_carry
     backend = RoboCasaPandaBackend(env, base_backoff=0.45, target_mode="offset", observe_contact=args.observe_contact)
     horizon_s = max(180.0, args.steps * 0.05)
     if snapshot is not None:
@@ -663,9 +716,12 @@ def main(argv: list[str] | None = None) -> int:
     rollout_used_teacher: list[bool] = []
     rollout_loaded_transport: list[bool] = []
 
+    carry_guard = None
+
     def action(*, loaded_transport: bool = False) -> np.ndarray:
-        use_teacher = args.teacher if loaded_transport else teacher_outside_transport
-        obs_vec = wbc.encode(backend._observation())
+        use_teacher = (args.teacher or args.feedback_carry) if loaded_transport else teacher_outside_transport
+        observation = backend._observation()
+        obs_vec = wbc.encode(observation)
         teacher_vec = None
         if use_teacher or args.save_rollout is not None or args.replay_policy != "both":
             teacher_vec = np.asarray(backend.teacher_action(), dtype=np.float32)
@@ -692,6 +748,9 @@ def main(argv: list[str] | None = None) -> int:
                 exec_vec[base_end:] = teacher_vec[base_end:]
             else:
                 exec_vec[:base_end] = teacher_vec[:base_end]
+        if loaded_transport and carry_guard is not None and carry_guard.update(observation) is not None:
+            exec_vec = exec_vec.copy()
+            exec_vec[:backend.profile.base.action_dim] = 0.0
         if args.save_rollout is not None and teacher_vec is not None:
             rollout_obs.append(obs_vec.copy())
             rollout_teacher_act.append(teacher_vec.copy())
@@ -711,7 +770,9 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     controller = "wbc_policy"
-    if args.teacher:
+    if args.feedback_carry:
+        controller = "feedback_carry"
+    elif args.teacher:
         controller = "privileged_teacher"
     elif args.policy_transport_only:
         controller = "wbc_policy_transport_only"
@@ -728,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         "obj_groups": args.obj_groups,
         "seed": args.seed,
         "controller": controller,
-        "checkpoint": None if args.teacher else str(args.checkpoint),
+        "checkpoint": None if args.teacher or args.feedback_carry else str(args.checkpoint),
         "target_source": "privileged_gt_metadata",
         "teleport_base": bool(args.teleport_base),
         "object_weld": False,
@@ -739,6 +800,9 @@ def main(argv: list[str] | None = None) -> int:
     scenario_fields = ("env_name", "layout", "style", "obj_groups", "seed", "teleport_base")
 
     def run_transport() -> bool:
+        nonlocal carry_guard
+        if args.feedback_carry:
+            carry_guard = _CarryGuard(backend._observation(), force_n=args.grasp_force_n, control_dt=wbc.control_dt)
         stages["transport"] = _run_base(
             wbc,
             backend,
@@ -749,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
             teleport=False,
             carried_object=args.object_body,
             carry_force_n=args.grasp_force_n,
+            carry_guard=carry_guard,
         )
         carried, _ = _body_pose(env, args.object_body)
         carried_left, carried_right = backend.finger_target_forces(_resolve_body(env, args.object_body))
@@ -762,6 +827,17 @@ def main(argv: list[str] | None = None) -> int:
         transport = stages["transport"]
         transport["base_speed_scale"] = args.transport_base_scale
         transport["controller"] = "privileged_teacher" if args.teacher else f"wbc_policy_{args.replay_policy}"
+        if carry_guard is not None:
+            transport["controller"] = "feedback_carry"
+            transport["guard"] = {
+                "paused_steps": carry_guard.paused_steps,
+                "peak_wrist_error_m": carry_guard.peak_wrist_error_m,
+                "minimum_measured_finger_force_n": carry_guard.minimum_finger_force_n,
+            }
+            if carry_guard.should_abort:
+                summary["failure_stage"] = "transport"
+                summary["transport_failure"] = carry_guard.reason
+                return False
         if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
             summary["failure_stage"] = "transport"
             summary["transport_failure"] = "lost_bilateral_contact"
@@ -776,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
         return True
 
     try:
-        if not args.teacher:
+        if not args.teacher and not args.feedback_carry:
             trainer, _ = WbcPPO.load(args.checkpoint, pandaomron_sim_profile(), device=args.device)
             policy = trainer.policy
             device = str(trainer.device)

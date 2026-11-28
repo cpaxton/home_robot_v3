@@ -55,7 +55,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fine-tune a WBC actor on task observations")
     parser.add_argument("--data", type=Path, nargs="+", required=True)
     parser.add_argument("--transport-only", action="store_true", help="train on loaded transport samples only")
-    parser.add_argument("--base-only", action="store_true", help="fit the base output rows and preserve arm outputs")
+    channels = parser.add_mutually_exclusive_group()
+    channels.add_argument("--base-only", action="store_true", help="fit the base output rows and preserve arm outputs")
+    channels.add_argument("--arm-only", action="store_true", help="fit Panda arm torque outputs and preserve other outputs")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=40)
@@ -75,6 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     profile = pandaomron_sim_profile()
     trainer, metadata = WbcPPO.load(args.checkpoint, profile, device=args.device)
+    # Layout is base, torso, arm torques, then the two Panda jaw requests.
+    arm_start = profile.base.action_dim + len(profile.torso.joints)
+    arm_stop = profile.action_dim - 2
     result = trainer.pretrain(
         observations,
         actions,
@@ -82,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
         base_action_dim=profile.base.action_dim if args.base_only else None,
+        action_slice=slice(arm_start, arm_stop) if args.arm_only else None,
     )
     print(f"bc_loss={result['bc_loss']:.6f} samples={int(result['bc_samples'])}", flush=True)
 
@@ -99,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             "samples": int(len(observations)),
             "transport_only": args.transport_only,
             "base_only": args.base_only,
+            "arm_only": args.arm_only,
             "episodes": int(len(np.unique(episodes))),
             "bc_loss": float(result["bc_loss"]),
             "epochs": int(args.epochs),

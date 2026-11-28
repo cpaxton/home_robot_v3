@@ -440,12 +440,26 @@ checkpoint trained from replay labels.
 For base-only DAgger, pass distinct training and evaluation handoff snapshots.
 Each round replays the current learned base with teacher arm hold, adds expert
 labels for those states, and fits the base output rows. The evaluation also
-runs both learned controllers from the held-out handoffs.
+runs both learned controllers from the held-out handoffs. Use `--channel arm`
+to collect with teacher driving and fit only the learned arm torque outputs.
 
 ```bash
 uv run python scripts/dagger_wbc_carry_replay.py \
   --train-state /tmp/panda-can.npz /tmp/panda-pear.npz --eval-state /tmp/panda-egg.npz \
   --checkpoint /path/to/policy.pt --output /tmp/panda-base-dagger
+```
+
+Use `--feedback-carry` for an executable, checkpoint-free carry controller.
+It uses base goal feedback and model-based joint hold. The retention monitor
+pauses base commands when the wrist deviates, either finger loses force, or
+the jaws close more than 4 mm relative to the confirmed grasp. Persistent
+suspected slip stops the carry. Target-specific contact and placement scores
+still come from the simulator. The live approach, grasp, and placement use
+the privileged task harness.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --feedback-carry \
+  --obj-groups can --json-out /tmp/panda-feedback-carry.json
 ```
 
 ## 7. Troubleshooting
