@@ -55,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fine-tune a WBC actor on task observations")
     parser.add_argument("--data", type=Path, nargs="+", required=True)
     parser.add_argument("--transport-only", action="store_true", help="train on loaded transport samples only")
+    parser.add_argument("--base-only", action="store_true", help="fit the base output rows and preserve arm outputs")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=40)
@@ -72,13 +73,15 @@ def main(argv: list[str] | None = None) -> int:
         f"obs={tuple(observations.shape)} actions={tuple(actions.shape)}",
         flush=True,
     )
-    trainer, metadata = WbcPPO.load(args.checkpoint, pandaomron_sim_profile(), device=args.device)
+    profile = pandaomron_sim_profile()
+    trainer, metadata = WbcPPO.load(args.checkpoint, profile, device=args.device)
     result = trainer.pretrain(
         observations,
         actions,
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
+        base_action_dim=profile.base.action_dim if args.base_only else None,
     )
     print(f"bc_loss={result['bc_loss']:.6f} samples={int(result['bc_samples'])}", flush=True)
 
@@ -95,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
             "data": [str(path) for path in args.data],
             "samples": int(len(observations)),
             "transport_only": args.transport_only,
+            "base_only": args.base_only,
             "episodes": int(len(np.unique(episodes))),
             "bc_loss": float(result["bc_loss"]),
             "epochs": int(args.epochs),

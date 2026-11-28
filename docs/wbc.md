@@ -437,6 +437,17 @@ Use `--teacher` for the replay reference, or `--replay-policy base` and
 teacher controls the others. Use a separate saved grasp to evaluate a
 checkpoint trained from replay labels.
 
+For base-only DAgger, pass distinct training and evaluation handoff snapshots.
+Each round replays the current learned base with teacher arm hold, adds expert
+labels for those states, and fits the base output rows. The evaluation also
+runs both learned controllers from the held-out handoffs.
+
+```bash
+uv run python scripts/dagger_wbc_carry_replay.py \
+  --train-state /tmp/panda-can.npz /tmp/panda-pear.npz --eval-state /tmp/panda-egg.npz \
+  --checkpoint /path/to/policy.pt --output /tmp/panda-base-dagger
+```
+
 ## 7. Troubleshooting
 
 - **Hard cases look wrong:** check `reached`; place failures can carry a
