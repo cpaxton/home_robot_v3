@@ -405,6 +405,37 @@ def _ramp_ee(
     return steps
 
 
+class _SlipOracle:
+    """Measure object pose change relative to the gripper in simulation."""
+
+    def __init__(self, env: Any, object_body: str, *, translation_m: float, rotation_rad: float) -> None:
+        self.env = env
+        self.object_body = _resolve_body(env, object_body)
+        self.reference = self._relative_pose()
+        self.translation_m = translation_m
+        self.rotation_rad = rotation_rad
+        self.peak_translation_m = 0.0
+        self.peak_rotation_rad = 0.0
+        self.first_crossing_step: int | None = None
+        self.steps = 0
+
+    def _relative_pose(self) -> np.ndarray:
+        gripper = _body_T(self.env, "gripper0_right_eef")
+        return np.linalg.solve(gripper, _body_T(self.env, self.object_body))
+
+    def sample(self) -> tuple[float, float, bool]:
+        pose = self._relative_pose()
+        translation = float(np.linalg.norm(pose[:3, 3] - self.reference[:3, 3]))
+        rotation = float(Rotation.from_matrix(pose[:3, :3] @ self.reference[:3, :3].T).magnitude())
+        self.peak_translation_m = max(self.peak_translation_m, translation)
+        self.peak_rotation_rad = max(self.peak_rotation_rad, rotation)
+        above_threshold = translation >= self.translation_m or rotation >= self.rotation_rad
+        if above_threshold and self.first_crossing_step is None:
+            self.first_crossing_step = self.steps
+        self.steps += 1
+        return translation, rotation, above_threshold
+
+
 class _CarryGuard:
     """Monitor a previously confirmed grasp with robot feedback."""
 
@@ -420,7 +451,7 @@ class _CarryGuard:
         self.minimum_finger_force_n = float("inf")
         self.reason: str | None = None
 
-    def update(self, observation) -> str | None:
+    def update(self, observation, *, oracle_slip: bool = False) -> str | None:
         arm = observation.arms[0]
         gripper = arm.gripper
         assert gripper is not None and arm.ee_target is not None
@@ -432,7 +463,9 @@ class _CarryGuard:
         self.minimum_finger_force_n = min(self.minimum_finger_force_n, force)
         last_reason = self.reason
         suspect_grasp = force < self.force_n or gap < self.initial_gap - 0.004
-        if suspect_grasp:
+        if oracle_slip:
+            self.reason = "oracle_slip"
+        elif suspect_grasp:
             self.reason = "suspected_slip"
         elif error > 0.05 or angle > 0.25:
             self.reason = "wrist_tracking_error"
@@ -447,7 +480,7 @@ class _CarryGuard:
 
     @property
     def should_abort(self) -> bool:
-        limit_s = 0.2 if self.reason == "suspected_slip" else 1.0
+        limit_s = 0.2 if self.reason in ("suspected_slip", "oracle_slip") else 1.0
         return self.bad_steps >= int(np.ceil(limit_s / self.control_dt))
 
 
@@ -647,7 +680,14 @@ def main(argv: list[str] | None = None) -> int:
     snapshot_mode.add_argument("--save-transport-state", type=Path, help="save the grasped carry handoff")
     snapshot_mode.add_argument("--replay-transport-state", type=Path, help="run only transport from a saved handoff")
     parser.add_argument("--replay-policy", choices=("both", "base", "arm"), default="both")
+    parser.add_argument("--teacher-slip-monitor", choices=("off", "label", "guard"), default="off")
+    parser.add_argument("--slip-translation-m", type=float, default=0.005)
+    parser.add_argument("--slip-rotation-rad", type=float, default=0.15)
     args = parser.parse_args(argv)
+    if args.teacher_slip_monitor == "guard" and not (args.teacher or args.feedback_carry):
+        parser.error("oracle braking requires --teacher or --feedback-carry")
+    if any(not np.isfinite(v) or v <= 0 for v in (args.slip_translation_m, args.slip_rotation_rad)):
+        parser.error("slip thresholds must be positive and finite")
     if args.replay_policy != "both" and (args.replay_transport_state is None or args.teacher or args.feedback_carry):
         parser.error("--replay-policy base/arm requires policy replay")
     paths = [args.json_out, args.save_rollout, args.save_transport_state, args.replay_transport_state]
@@ -694,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
             obj_groups=args.obj_groups,
             seed=args.seed,
         )
-    args.observe_contact = args.observe_contact or args.feedback_carry
+    args.observe_contact = args.observe_contact or args.feedback_carry or args.teacher_slip_monitor == "guard"
     backend = RoboCasaPandaBackend(env, base_backoff=0.45, target_mode="offset", observe_contact=args.observe_contact)
     horizon_s = max(180.0, args.steps * 0.05)
     if snapshot is not None:
@@ -717,6 +757,8 @@ def main(argv: list[str] | None = None) -> int:
     rollout_loaded_transport: list[bool] = []
 
     carry_guard = None
+    slip_oracle = None
+    rollout_slip: list[tuple[float, float, bool]] = []
 
     def action(*, loaded_transport: bool = False) -> np.ndarray:
         use_teacher = (args.teacher or args.feedback_carry) if loaded_transport else teacher_outside_transport
@@ -748,15 +790,22 @@ def main(argv: list[str] | None = None) -> int:
                 exec_vec[base_end:] = teacher_vec[base_end:]
             else:
                 exec_vec[:base_end] = teacher_vec[:base_end]
-        if loaded_transport and carry_guard is not None and carry_guard.update(observation) is not None:
-            exec_vec = exec_vec.copy()
-            exec_vec[:backend.profile.base.action_dim] = 0.0
+        slip = (float("nan"), float("nan"), False)
+        if loaded_transport and slip_oracle is not None:
+            slip = slip_oracle.sample()
+        if loaded_transport and carry_guard is not None:
+            oracle_slip = args.teacher_slip_monitor == "guard" and slip[2]
+            if carry_guard.update(observation, oracle_slip=oracle_slip) is not None:
+                exec_vec = exec_vec.copy()
+                exec_vec[:backend.profile.base.action_dim] = 0.0
         if args.save_rollout is not None and teacher_vec is not None:
             rollout_obs.append(obs_vec.copy())
             rollout_teacher_act.append(teacher_vec.copy())
             rollout_requested_act.append(exec_vec.copy())
             rollout_used_teacher.append(use_teacher)
             rollout_loaded_transport.append(loaded_transport)
+            if args.teacher_slip_monitor != "off":
+                rollout_slip.append(slip)
         return exec_vec
 
     source_revision = None
@@ -800,8 +849,12 @@ def main(argv: list[str] | None = None) -> int:
     scenario_fields = ("env_name", "layout", "style", "obj_groups", "seed", "teleport_base")
 
     def run_transport() -> bool:
-        nonlocal carry_guard
-        if args.feedback_carry:
+        nonlocal carry_guard, slip_oracle
+        if args.teacher_slip_monitor != "off":
+            slip_oracle = _SlipOracle(
+                env, args.object_body, translation_m=args.slip_translation_m, rotation_rad=args.slip_rotation_rad
+            )
+        if args.feedback_carry or args.teacher_slip_monitor == "guard":
             carry_guard = _CarryGuard(backend._observation(), force_n=args.grasp_force_n, control_dt=wbc.control_dt)
         stages["transport"] = _run_base(
             wbc,
@@ -827,8 +880,20 @@ def main(argv: list[str] | None = None) -> int:
         transport = stages["transport"]
         transport["base_speed_scale"] = args.transport_base_scale
         transport["controller"] = "privileged_teacher" if args.teacher else f"wbc_policy_{args.replay_policy}"
+        final_oracle_slip = False
+        if slip_oracle is not None:
+            _, _, final_oracle_slip = slip_oracle.sample()
+            transport["slip_oracle"] = {
+                "mode": args.teacher_slip_monitor,
+                "translation_threshold_m": slip_oracle.translation_m,
+                "rotation_threshold_rad": slip_oracle.rotation_rad,
+                "first_crossing_step": slip_oracle.first_crossing_step,
+                "peak_translation_m": slip_oracle.peak_translation_m,
+                "peak_rotation_rad": slip_oracle.peak_rotation_rad,
+            }
         if carry_guard is not None:
-            transport["controller"] = "feedback_carry"
+            if args.feedback_carry:
+                transport["controller"] = "feedback_carry"
             transport["guard"] = {
                 "paused_steps": carry_guard.paused_steps,
                 "peak_wrist_error_m": carry_guard.peak_wrist_error_m,
@@ -838,6 +903,10 @@ def main(argv: list[str] | None = None) -> int:
                 summary["failure_stage"] = "transport"
                 summary["transport_failure"] = carry_guard.reason
                 return False
+        if args.teacher_slip_monitor == "guard" and final_oracle_slip:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "oracle_slip"
+            return False
         if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
             summary["failure_stage"] = "transport"
             summary["transport_failure"] = "lost_bilateral_contact"
@@ -1376,6 +1445,14 @@ def main(argv: list[str] | None = None) -> int:
             args.json_out.write_text(json.dumps(summary, indent=2) + "\n")
         if args.save_rollout is not None and rollout_obs:
             args.save_rollout.parent.mkdir(parents=True, exist_ok=True)
+            slip_fields = {}
+            if rollout_slip:
+                slip_array = np.asarray(rollout_slip)
+                slip_fields = {
+                    "oracle_slip_translation_m": slip_array[:, 0],
+                    "oracle_slip_rotation_rad": slip_array[:, 1],
+                    "oracle_slip": slip_array[:, 2].astype(bool),
+                }
             np.savez_compressed(
                 args.save_rollout,
                 observations=np.stack(rollout_obs, axis=0),
@@ -1388,6 +1465,7 @@ def main(argv: list[str] | None = None) -> int:
                 transport_replay=np.asarray(snapshot is not None),
                 transport_success=np.asarray([bool(summary.get("transport_success", False))]),
                 task_success=np.asarray([bool(summary.get("task_success", False))]),
+                **slip_fields,
             )
 
 

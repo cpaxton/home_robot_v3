@@ -462,6 +462,21 @@ MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --feedback-carry \
   --obj-groups can --json-out /tmp/panda-feedback-carry.json
 ```
 
+In simulation, add `--teacher-slip-monitor label` to record object motion
+relative to the gripper without changing the controller. The saved rollout
+includes sample-aligned `oracle_slip_translation_m`, `oracle_slip_rotation_rad`,
+and `oracle_slip` fields outside the policy observations. Filter by
+`loaded_transport` before using the labels. With the teacher or feedback carry
+controller, `--teacher-slip-monitor guard` also brakes on an oracle threshold
+crossing. The defaults are 5 mm of translation or 0.15 rad of rotation.
+Use `--slip-translation-m` and `--slip-rotation-rad` to vary them in simulation.
+
+The task layer can supply the destination, approach standoff, and capped
+transport speed through the pick-place CLI. It can select the simulation
+monitor and thresholds when collecting labels. Per-step arm hold and braking
+remain in the carry controller. The simulator oracle requires access to
+the object pose and is suitable for qualification and supervision.
+
 ## 7. Troubleshooting
 
 - **Hard cases look wrong:** check `reached`; place failures can carry a

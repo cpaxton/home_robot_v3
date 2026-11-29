@@ -254,3 +254,25 @@ def test_carry_guard_pauses_for_tracking_error_and_aborts_on_persistent_slip():
         assert not guard.should_abort
     assert guard.update(observation(jaw_gap=0.044)) == "suspected_slip"
     assert guard.should_abort
+
+
+def test_slip_oracle_ignores_rigid_gripper_motion_and_labels_relative_translation(monkeypatch):
+    from emet.app import wbc_robocasa_pick_place as runner
+
+    hand = np.eye(4)
+    relative = np.eye(4)
+    relative[0, 3] = 0.1
+    monkeypatch.setattr(runner, "_resolve_body", lambda env, body: body)
+    monkeypatch.setattr(
+        runner, "_body_T", lambda env, body: hand if body == "gripper0_right_eef" else hand @ relative
+    )
+    oracle = runner._SlipOracle(None, "obj_main", translation_m=0.005, rotation_rad=0.15)
+    hand[:3, :3] = runner.Rotation.from_euler("z", 0.7).as_matrix()
+    hand[:3, 3] = (0.4, -0.2, 0.1)
+    assert oracle.sample()[2] is False
+    relative[1, 3] += 0.006
+    shift, angle, slip = oracle.sample()
+    assert shift == pytest.approx(0.006)
+    assert angle == pytest.approx(0.0)
+    assert slip
+    assert oracle.first_crossing_step == 1
