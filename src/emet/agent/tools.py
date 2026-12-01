@@ -98,6 +98,8 @@ def navigation_feedback(agent: Any | None) -> dict:
         "min_clearance_required_m",
         "footprint",
         "approach_sampling",
+        "prospective_goal",
+        "frontier_sampling",
     )
     result = {key: meta[key] for key in keys if key in meta}
     candidates = meta.get("view_candidates")
@@ -587,6 +589,8 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         clr = format_base_clearance_hint(agent)
         if clr:
             parts.append(clr)
+        if outcome == "insufficient_floor_coverage":
+            parts.append("The target is localized. The unvalidated approach pose is for planning only. Use a safe scan or exploration to observe more floor before retrying.")
         if outcome in {
             "user_cancelled",
             "aborted_waypoint_timeout",
