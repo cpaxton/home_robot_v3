@@ -10,7 +10,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from emet.agent.skills.specs import CHAT_SKILL_SPECS, EQA_SKILL_SPECS
+FROZEN_TOOLS = Path("configs/eval/harness_assessment_20261119_tools.txt")
 
 STATUSES = ("passed", "failed", "infrastructure_error", "timeout", "blocked", "pending")
 TIMINGS = ("wall_s", "simulation_s", "model_s", "planning_s")
@@ -21,11 +21,11 @@ def load_manifest(path, root):
     if protocol["schema_version"] != 1:
         raise ValueError("Unsupported assessment version")
     names = [name for group in protocol["groups"] for name in group["tools"]]
-    registry = {spec.name for spec in (*CHAT_SKILL_SPECS, *EQA_SKILL_SPECS)}
-    if set(names) != registry or len(names) != len(registry):
+    frozen_tools = set((root / FROZEN_TOOLS).read_text().splitlines())
+    if set(names) != frozen_tools or len(names) != len(frozen_tools):
         raise ValueError(
-            f"Tool inventory mismatch: missing={sorted(registry - set(names))}, "
-            f"unknown={sorted(set(names) - registry)}, duplicates={len(names) - len(set(names))}"
+            f"Tool inventory mismatch: missing={sorted(frozen_tools - set(names))}, "
+            f"unknown={sorted(set(names) - frozen_tools)}, duplicates={len(names) - len(set(names))}"
         )
     dev_cases = json.loads((root / protocol["development_cases"]).read_text())["episodes"]
     cases = list(protocol["cases"])

@@ -27,12 +27,20 @@ def test_manifest_has_every_tool_and_preserves_distinct_case_assignments(report_
     assert sum(len(group["tools"]) for group in protocol["groups"]) == 44
 
 
-def test_manifest_rejects_missing_skill(report_module, tmp_path):
+@pytest.mark.parametrize(
+    ("tools", "message"),
+    [
+        (["look_around", "send_image", "take_picture"], "missing=.*describe_scene"),
+        (["describe_scene", "look_around", "send_image", "take_picture", "ask_user"], "unknown=.*ask_user"),
+        (["describe_scene", "look_around", "send_image", "take_picture", "describe_scene"], "duplicates=1"),
+    ],
+)
+def test_manifest_rejects_inventory_changes(report_module, tmp_path, tools, message):
     protocol = json.loads(MANIFEST.read_text())
-    protocol["groups"][0]["tools"].remove("describe_scene")
+    protocol["groups"][0]["tools"] = tools
     path = tmp_path / "assessment.json"
     path.write_text(json.dumps(protocol))
-    with pytest.raises(ValueError, match="missing=.*describe_scene"):
+    with pytest.raises(ValueError, match=message):
         report_module.load_manifest(path, ROOT)
 
 

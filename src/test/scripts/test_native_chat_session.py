@@ -4,6 +4,7 @@
 
 import importlib
 import json
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("single_transfer", [False, True])
-def test_cli_startup_failure_without_audit_writes_failed_summary(monkeypatch, tmp_path, single_transfer):
+@pytest.mark.parametrize(
+    ("single_transfer", "timed_out"), [(False, False), (True, False), (True, True)]
+)
+def test_cli_failure_writes_failed_summary(monkeypatch, tmp_path, single_transfer, timed_out):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
     runner = importlib.import_module("eval_native_chat_session")
     config = SimpleNamespace(no_cameras=True, port_offset=0)
@@ -23,11 +26,20 @@ def test_cli_startup_failure_without_audit_writes_failed_summary(monkeypatch, tm
     monkeypatch.setattr(runner, "live_table_robot", lambda *a, **kw: nullcontext(robot))
     monkeypatch.setattr(runner, "goal_predicates", lambda robot, goals: {name: {"satisfied": False} for name in goals})
     terminated = []
-    process = SimpleNamespace(wait=lambda **kw: 1)
+    def wait(timeout):
+        if timed_out:
+            raise subprocess.TimeoutExpired("run-agent", timeout)
+        return 1
+
+    process = SimpleNamespace(wait=wait)
     commands = []
 
     def launch(cli, **kwargs):
         commands.extend(cli)
+        if timed_out:
+            chat = kwargs["cwd"] / "logs" / "chat"
+            chat.mkdir(parents=True)
+            (chat / "session.jsonl").write_text('{"role":"user","content":"Move the cylinder"}\n{"role":')
         return process
 
     monkeypatch.setattr(runner, "popen_session", launch)
@@ -65,3 +77,5 @@ def test_cli_startup_failure_without_audit_writes_failed_summary(monkeypatch, tm
     instruction = commands[commands.index("--command") + 1]
     assert ("blue cube" in instruction) is not single_transfer
     assert result["simulation_s"] is None
+    assert result["timed_out"] is timed_out
+    assert result["cli_exit_code"] == (None if timed_out else 1)

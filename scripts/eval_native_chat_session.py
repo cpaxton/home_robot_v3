@@ -24,6 +24,12 @@ from emet.simulation.mujoco_server_stretch import default_scene_xml_path
 from emet.utils.process_tree import popen_session, terminate_process_tree
 
 
+def read_jsonl(path, *, timed_out):
+    with path.open() as stream:
+        # A terminated writer may leave an incomplete final record.
+        return [json.loads(line) for line in stream if not timed_out or line.endswith("\n")]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -128,11 +134,11 @@ def main():
             for _ in range(40):
                 robot.step(.05)
                 stable &= all(r['satisfied'] for r in goal_predicates(robot, goals).values())
-        rows = [json.loads(line) for p in sorted((out / 'logs/chat').glob('*.jsonl'))
-                for line in p.read_text().splitlines()]
+        rows = [row for p in sorted((out / 'logs/chat').glob('*.jsonl'))
+                for row in read_jsonl(p, timed_out=timed_out)]
         outcomes = [row['content'] for row in rows if row['role'] == 'tool']
         audit_path = out / 'actuation.jsonl'
-        audit = [json.loads(line) for line in audit_path.read_text().splitlines()] if audit_path.exists() else []
+        audit = read_jsonl(audit_path, timed_out=timed_out) if audit_path.exists() else []
         envelopes = []
         for row in outcomes:
             try:

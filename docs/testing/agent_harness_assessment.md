@@ -68,7 +68,10 @@ scoping a motion session. See the [Mars operator guide](../robots/innate_mars_ha
 
 ## Evidence and paper figures
 
-Run the analysis-only exporter from the frozen checkout:
+Run the analysis-only exporter with the frozen November 19 manifest. It validates
+the tool groups against the recorded tool names in
+`configs/eval/harness_assessment_20261119_tools.txt`, captured from the source commit
+listed in the manifest.
 
 ```sh
 PYTHONPATH=src python scripts/summarize_harness_assessment.py \
