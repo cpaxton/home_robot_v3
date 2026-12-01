@@ -1620,6 +1620,20 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             return cid
         return -1
 
+    def _validate_observed_cameras(self) -> None:
+        """Require registered robot-mounted cameras for sensor-only operation."""
+        if self._no_cameras or not self._spec.camera_names or self._mjmodel is None:
+            raise ValueError("observed-only operation requires robot-mounted cameras")
+        model = self._mjmodel
+        base = model.body(self._spec.base_link_name).id
+        for name in self._spec.camera_names:
+            camera = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
+            body = int(model.cam_bodyid[camera]) if camera >= 0 else 0
+            while body and body != base:
+                body = int(model.body_parentid[body])
+            if body != base:
+                raise ValueError(f"observed-only camera {name!r} is missing or outside the robot")
+
     def _get_camera_K(self, camera_name: str, width: int = 640, height: int = 480):
         """Compute intrinsic matrix from MuJoCo camera fovy."""
         cam_id = mujoco.mj_name2id(self._mjmodel, mujoco.mjtObj.mjOBJ_CAMERA, camera_name)
@@ -3061,6 +3075,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
     ) -> None:
         self._configure_offscreen_gl(use_glx=use_glx)
         self._load_model()
+        if self._observed_only:
+            self._validate_observed_cameras()
         self._running = True
         pl_debug = robosuite_post_load_debug_enabled(self._debug_molmospaces_spawn)
         if self._mjmodel is not None and self._mjdata is not None:

@@ -20,6 +20,9 @@ def test_panda_omron_uses_the_scene_robot_and_right_arm():
     assert spec.scene_provides_mjcf is True
     assert spec.default_arm == "right"
     assert spec.base_link_name == "mobilebase0_base"
+    assert spec.camera_names == ["robot0_agentview_center", "robot0_eye_in_hand"]
+    assert spec.footprint.length == 0.70
+    assert spec.footprint.length_offset == -0.20
     assert spec.planar_base_joint_names == (
         "mobilebase0_joint_mobile_forward",
         "mobilebase0_joint_mobile_side",

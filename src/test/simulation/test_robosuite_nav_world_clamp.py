@@ -348,3 +348,28 @@ def test_observed_session_excludes_scene_metadata_and_rejects_privileged_command
         server.handle_action({"nav_teleport": True, "xyt": [0, 0, 0]})
     with pytest.raises(ValueError, match="collision queries"):
         server.check_base_poses([[0, 0, 0]])
+
+
+@pytest.mark.parametrize("camera", ["mounted", "outside", "missing"])
+def test_observed_camera_must_be_mounted_on_robot(camera):
+    import mujoco
+    from types import SimpleNamespace
+
+    server = object.__new__(RobosuiteZmqServer)
+    server._no_cameras = False
+    server._spec = SimpleNamespace(base_link_name="base", camera_names=[camera])
+    server._mjmodel = mujoco.MjModel.from_xml_string("""
+        <mujoco>
+          <worldbody>
+            <camera name="outside"/>
+            <body name="base">
+              <body name="mast"><camera name="mounted"/></body>
+            </body>
+          </worldbody>
+        </mujoco>
+    """)
+    if camera == "mounted":
+        server._validate_observed_cameras()
+    else:
+        with pytest.raises(ValueError, match="missing or outside"):
+            server._validate_observed_cameras()
