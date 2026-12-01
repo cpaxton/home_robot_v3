@@ -22,6 +22,12 @@ success and no GT actor inputs.
       `7/7` `PickPlaceCounterToSink` and `4/4` `PickPlaceCounterToCabinet`
       `env._check_success()` with 100% dynamic MuJoCo base driving (no teleport,
       no weld). Privileged teacher targets only.
+- [ ] Qualify PandaOmron's feedback carry as the default LLM-callable carry
+      path (#276). Let the task layer supply destination, standoff, and capped
+      speed. Use stable arm hold, bounded base motion, and a stop on weak grip.
+      Keep the simulator slip oracle optional for diagnostics and labels.
+      Revisit learned slip prediction only if realistic carry failures show
+      that the basic guard misses a repeatable problem.
 - [ ] Task-posture BC/DAgger fine-tune of `pandaomron_robust` from
       `run_wbc_robocasa_pick_place.py --save-rollout` so the learned RL-WBC
       actor closes the top-down pregrasp gap (`2.19 rad` OOD wrist offset).
