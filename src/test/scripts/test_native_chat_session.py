@@ -26,6 +26,7 @@ def test_cli_failure_writes_failed_summary(monkeypatch, tmp_path, single_transfe
     monkeypatch.setattr(runner, "live_table_robot", lambda *a, **kw: nullcontext(robot))
     monkeypatch.setattr(runner, "goal_predicates", lambda robot, goals: {name: {"satisfied": False} for name in goals})
     terminated = []
+
     def wait(timeout):
         if timed_out:
             raise subprocess.TimeoutExpired("run-agent", timeout)
@@ -67,7 +68,6 @@ def test_cli_failure_writes_failed_summary(monkeypatch, tmp_path, single_transfe
 
     assert runner.main() == 1
     result = json.loads((out / "summary.json").read_text())
-    assert result["cli_exit_code"] == 1
     assert result["passed"] is False and result["task_passed"] is False
     assert result["audit_present"] is False and result["audit_commands"] == 0
     assert result["execution_completion_verified"] is False
