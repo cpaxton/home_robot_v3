@@ -79,6 +79,11 @@ PYTHONPATH=src python scripts/summarize_harness_assessment.py \
   --output /path/to/run/figure-inputs --plot
 ```
 
+The exporter writes `case_outcomes.csv`, `capability_matrix.md`, and
+`summary.json`. The [November 19 archive](../../paper/data/harness_assessment_20261119/README.md)
+preserves its per-case results in a JSON ledger with recovery and artifact
+availability notes.
+
 The exporter also accepts no results to materialize the assignments and
 capability matrix. Pass `--recorded-geometry` and `--recorded-replay` with the
 corresponding raw directories to render an example history success and a retained

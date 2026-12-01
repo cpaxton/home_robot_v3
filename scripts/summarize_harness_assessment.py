@@ -127,7 +127,7 @@ def export(manifest_path, report_paths, out, root):
     table = [
         "# Agent capability matrix",
         "",
-        "The evidence column is the audited starting inventory. Run results are in case_outcomes.csv.",
+        "The Prior evidence column records the evidence available at the start of the assessment.",
         "",
         "| Group | Registry entries | Adapters | Input evidence | Prior evidence | Independent check | Next check |",
         "|---|---|---|---|---|---|---|",
