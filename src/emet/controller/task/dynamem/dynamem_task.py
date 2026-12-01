@@ -717,7 +717,8 @@ class DynamemTaskExecutor:
                 self.agent.move_to_manip_posture()
             elif command == "rotate_in_place":
                 logger.info("Rotate in place to scan environments.")
-                self.agent.rotate_in_place()
+                if self.agent.rotate_in_place() is False:
+                    self._last_exec_ok = False
                 from emet.memory.lifelong import save_lifelong_checkpoint
 
                 save_dir = getattr(getattr(self.agent, "voxel_map", None), "log", None) or getattr(

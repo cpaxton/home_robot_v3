@@ -213,3 +213,23 @@ def test_navigation_diagnostics_includes_plan_line():
     out = by_name["navigation_diagnostics"].func()
     assert "Last plan:" in out
     assert "localize=graph" in out
+
+
+def test_scan_reports_validated_turn_rejection():
+    agent = type("Agent", (), {
+        "_last_scan_turn": {"code": "motion_rejected", "data": {"execution_started": False}},
+    })()
+
+    class Executor:
+        _last_exec_ok = False
+
+        def __call__(self, commands):
+            return True
+
+    executor = Executor()
+    executor.agent = agent
+    tool = next(t for t in get_tools({"executor": executor, "robot": None}) if t.name == "scan_environment")
+    outcome = tool.func()
+    assert not outcome.ok
+    assert outcome.status == "motion_rejected"
+    assert outcome.payload["turn"]["data"]["execution_started"] is False

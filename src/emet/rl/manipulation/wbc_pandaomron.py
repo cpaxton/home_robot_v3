@@ -42,6 +42,7 @@ from emet.controller.manipulation.wbc_profiles import (
 from emet.rl.manipulation.models import set_wbc_payload
 from emet.rl.manipulation.wbc_contact import ContactReading, MuJoCoContactSensor
 from emet.rl.manipulation.wbc_env import WbcPerturbation
+from emet.simulation.planar_drive import compensate_planar_stiction
 
 _BASE_JOINTS = (
     "mobilebase0_joint_mobile_forward",
@@ -55,6 +56,8 @@ _BASE_ACTUATORS = (
 )
 _TORSO_JOINT = "mobilebase0_joint_torso_height"
 _TORSO_ACTUATOR = "mobilebase0_actuator_torso_height"
+
+
 _ARM_JOINTS = tuple(f"robot0_joint{i}" for i in range(1, 8))
 _ARM_ACTUATORS = tuple(f"robot0_torq_j{i}" for i in range(1, 8))
 _GRIPPER_JOINTS = ("gripper0_finger_joint1", "gripper0_finger_joint2")
@@ -110,8 +113,8 @@ class PandaOmronWbcBackend:
             raise ValueError("target_range must be positive when arm goals are enabled")
         if not 0 <= arm_goal_probability <= 1 or not 0 <= base_goal_probability <= 1:
             raise ValueError("goal probabilities must be in [0, 1]")
-        if base_goal_mode not in {"forward", "any"}:
-            raise ValueError("base_goal_mode must be forward or any")
+        if base_goal_mode not in {"forward", "any", "turn_in_place"}:
+            raise ValueError("base_goal_mode must be forward, any, or turn_in_place")
 
         self.control_dt = float(control_dt)
         self.target_range = float(target_range)
@@ -248,7 +251,15 @@ class PandaOmronWbcBackend:
             np.asarray(command.base_velocity, dtype=np.float64), -self._base_limits, self._base_limits
         )
         self._base_command += np.clip(desired_base - self._base_command, -self._base_step, self._base_step)
-        self.data.ctrl[self._base_act] = self._base_command
+        base_ctrl = self._base_command
+        if self.base_goal_mode == "turn_in_place":
+            jacobian = self._chassis_twist_jacobian()
+            rates = np.linalg.solve(jacobian, self._base_command)
+            gain = np.abs(self.model.actuator_gainprm[self._base_act, 0])
+            friction = self.model.dof_frictionloss[self._base_v]
+            bias = np.divide(friction, gain, out=np.zeros(3), where=gain > 1e-6)
+            base_ctrl = compensate_planar_stiction(rates, bias)
+        self.data.ctrl[self._base_act] = base_ctrl
         if "right" in command.grippers:
             values = np.asarray(command.grippers["right"].values, dtype=np.float64)
             if values.shape != (2,) or not np.isfinite(values).all():
@@ -319,6 +330,11 @@ class PandaOmronWbcBackend:
                 else:
                     wz = float(np.sign(yaw_error) * min(self._base_limits[2], max(0.3, 2.0 * abs(yaw_error))))
                 base_command = np.array([vx, vy, wz])
+                if self.base_goal_mode == "turn_in_place":
+                    base_command = np.clip(
+                        [2.0 * forward, 2.0 * lateral, 2.0 * yaw_error],
+                        -self._base_limits, self._base_limits,
+                    )
         else:
             base_command = np.zeros(3)
         bias = np.asarray(self.data.qfrc_bias[self._arm_v], dtype=np.float64)
@@ -381,6 +397,13 @@ class PandaOmronWbcBackend:
 
     def close(self) -> None:
         return None
+
+    def _chassis_twist_jacobian(self) -> np.ndarray:
+        linear = np.zeros((3, self.model.nv))
+        angular = np.zeros_like(linear)
+        mujoco.mj_jacBody(self.model, self.data, linear, angular, self._base_body)
+        rotation = self.data.xmat[self._base_body].reshape(3, 3)
+        return np.vstack((rotation[:, :2].T @ linear, angular[2]))[:, self._base_v]
 
     def _base_pose(self) -> tuple[float, float, float]:
         rotation = self.data.xmat[self._base_body].reshape(3, 3)
@@ -454,6 +477,9 @@ class PandaOmronWbcBackend:
         if self.rng.random() >= self.base_goal_probability:
             return None
         x, y, yaw = self._base_pose()
+        if self.base_goal_mode == "turn_in_place":
+            angle = self.rng.uniform(np.pi / 12, np.pi / 2)
+            return x, y, _wrap(yaw + float(self.rng.choice((-1, 1))) * angle)
         if self.base_goal_mode == "forward":
             distance = float(self.rng.uniform(0.05, 0.15))
             bearing = float(self.rng.uniform(-0.25, 0.25))
@@ -470,7 +496,10 @@ class PandaOmronWbcBackend:
         if contact is None:
             contact = self._contact_sensor.read(self.data)
         base_pose = self._base_pose()
-        base_twist = tuple(float(v) for v in self.data.qvel[self._base_v])
+        rates = self.data.qvel[self._base_v]
+        if self.base_goal_mode == "turn_in_place":
+            rates = self._chassis_twist_jacobian() @ rates
+        base_twist = tuple(float(v) for v in rates)
         torso = JointGroupObservation(
             name="torso",
             position=(float(self.data.qpos[self._torso_q]),),

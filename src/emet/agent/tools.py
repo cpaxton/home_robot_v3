@@ -703,6 +703,13 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         keep_running = executor([("rotate_in_place", "")])
         task_ok = keep_running and bool(getattr(executor, "_last_exec_ok", True))
         if not task_ok:
+            turn = getattr(_agent_from_context(context), "_last_scan_turn", None)
+            if isinstance(turn, dict):
+                return ToolOutcome(
+                    False, status=turn.get("code", "failed"),
+                    note="Scan stopped before the next heading.", tool="scan_environment",
+                    payload={"turn": turn},
+                )
             return ToolOutcome(False, status="failed", note="Scan interrupted or failed.", tool="scan_environment")
         gsize = _graph_size_line(context)
         if gsize:

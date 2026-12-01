@@ -116,3 +116,26 @@ def test_pandaomron_payload_mass_changes_measured_wrench():
     assert loaded.model.body_mass[loaded._payload_body] == pytest.approx(1e-9)
     assert loaded.model.body_ipos[loaded._payload_body] == pytest.approx((0.0, 0.0, 0.0))
     loaded.close()
+
+
+@pytest.mark.sim
+def test_turn_in_place_teacher_holds_chassis_xy_across_signed_goals():
+    from emet.rl.manipulation.wbc_dagger import WbcSubtask, WbcTaskSuiteEnv, evaluate_suite
+
+    task = WbcSubtask("turn_in_place", False, True, False, 0.0, 8.0, "turn_in_place")
+    env = WbcTaskSuiteEnv((task,), robot="pandaomron")
+    try:
+        headings = []
+        for seed in range(10000, 10012):
+            env.reset(seed=seed, options={"subtask": task.name})
+            backend = env.envs[task.name].backend
+            x, y, yaw = backend._base_pose()
+            tx, ty, tyaw = backend._target_base
+            np.testing.assert_allclose([tx, ty], [x, y])
+            headings.append(np.arctan2(np.sin(tyaw - yaw), np.cos(tyaw - yaw)))
+        assert min(headings) < 0 < max(headings)
+        result = evaluate_suite(env, None, teacher=True, episodes_per_task=12, seed=10000)[task.name]
+        assert result["success_rate"] == 1.0
+        assert result["peak_xy_drift_m"] < 0.04
+    finally:
+        env.close()

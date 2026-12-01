@@ -69,6 +69,19 @@ uv run python -m emet.rl.manipulation.wbc_coverage \
   --out /tmp/wbc-gate-report.json
 ```
 
+Panda Omron's turn-in-place subtask samples signed turns from 15° to 90°
+with a fixed chassis XY target. The report includes peak XY drift and worst
+final yaw error. Select it explicitly to train or rehearse this distribution:
+
+```bash
+uv run python -m emet.rl.manipulation.wbc_dagger \
+  --robot pandaomron --subtasks turn_in_place --output /tmp/panda-turn
+```
+
+This uses the direct WBC plant. To check the swept footprint for shared-agent
+scans and `rotate_base`, run the agent with
+`--set mapping.motion_planner.obstacle_map_mode=physical`.
+
 For the other four robots, one registry consumes per-robot reports:
 
 ```bash

@@ -67,7 +67,7 @@ class WbcSubtask:
             raise ValueError(f"{self.name} target_range must be positive")
         if not np.isfinite(self.horizon_s) or self.horizon_s <= 0:
             raise ValueError(f"{self.name} horizon must be positive")
-        if self.base_goal_mode not in {"forward", "any"}:
+        if self.base_goal_mode not in {"forward", "any", "turn_in_place"}:
             raise ValueError(f"{self.name} has invalid base_goal_mode")
         if not np.isfinite(self.weight) or self.weight <= 0:
             raise ValueError(f"{self.name} weight must be positive")
@@ -304,6 +304,8 @@ class WbcTaskSuiteEnv(gym.Env):
         if not 0.0 <= float(hard_case_probability) <= 1.0:
             raise ValueError("hard_case_probability must be in [0, 1]")
         for task in subtasks:
+            if task.base_goal_mode == "turn_in_place" and (robot != "pandaomron" or not task.base_goal or task.hold_base):
+                raise ValueError("turn_in_place requires an enabled PandaOmron base goal")
             if (task.payload_mass_range[1] > 0 or task.gripper_close) and robot not in {"pandaomron", "stretch"}:
                 raise ValueError(f"payload and gripper perturbations are unsupported for {robot}")
             if task.torso_range is not None and robot != "pandaomron":
@@ -511,6 +513,8 @@ def evaluate_suite(
         tracking_final, tracking_settled_max, tracking_episode_max = [], [], []
         collision_measured = True
         contact_available, contact_steps = 0, 0
+        turn_metrics = name == "turn_in_place"
+        peak_drift = final_yaw_error = 0.0
         control_dt = float(env.envs[name].control_dt)
         for episode in range(episodes_per_task):
             observation, _ = env.reset(
@@ -544,13 +548,18 @@ def evaluate_suite(
                 collision |= bool(info.get("collision", False))
                 collision_is_measured &= bool(info.get("collision_measured", True))
                 collision_measured &= bool(info.get("collision_measured", False))
-                pos_error = float(info.get("reward_terms", {}).get("pos_err", float("nan")))
+                reward_terms = info.get("reward_terms", {})
+                if turn_metrics:
+                    peak_drift = max(peak_drift, reward_terms["base_xy_err"])
+                pos_error = float(reward_terms.get("pos_err", float("nan")))
                 if np.isfinite(pos_error):
                     pos_errors.append(pos_error)
                 if info.get("success", False) and first_success_index is None:
                     first_success_index = max(0, len(pos_errors) - 1)
                 success |= bool(info.get("success", False))
                 done = bool(terminated or truncated)
+            if turn_metrics:
+                final_yaw_error = max(final_yaw_error, reward_terms["base_heading_err"])
             elapsed = float(info.get("elapsed_s", steps * control_dt))
             settled_errors = pos_errors if first_success_index is None else pos_errors[first_success_index:]
             settled = settled_errors[-TRACKING_WINDOW_STEPS:]
@@ -580,6 +589,8 @@ def evaluate_suite(
             "duration_s": float(np.mean(durations)),
             "contact_state_rate": float(contact_available / max(contact_steps, 1)),
         }
+        if turn_metrics:
+            results[name].update(peak_xy_drift_m=peak_drift, max_final_yaw_error_rad=final_yaw_error)
         all_returns.extend(returns)
         all_success.extend(successes)
         all_contact_available += contact_available
@@ -818,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--noise-std", type=float, default=0.05)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--subtasks", default=None, help="comma-separated suite; defaults to the robot's full suite")
+    parser.add_argument("--subtasks", default=None, help="comma-separated suite; PandaOmron also supports turn_in_place")
     parser.add_argument("--hard-cases", type=Path, help="JSON hard cases exported from manipulation failures")
     parser.add_argument("--hard-case-probability", type=float, default=0.0)
     args = parser.parse_args(argv)
@@ -828,6 +839,8 @@ def main(argv: list[str] | None = None) -> int:
     requested = (
         list(tasks) if args.subtasks is None else [name.strip() for name in args.subtasks.split(",") if name.strip()]
     )
+    if "turn_in_place" in requested and get_wbc_robot(args.robot).name == "pandaomron":
+        tasks["turn_in_place"] = WbcSubtask("turn_in_place", False, True, False, 0.0, 8.0, "turn_in_place", 0.2)
     unknown = set(requested) - set(tasks)
     if unknown:
         parser.error(f"unknown subtasks: {sorted(unknown)}")
