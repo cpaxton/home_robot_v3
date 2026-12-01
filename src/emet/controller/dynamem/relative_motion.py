@@ -41,6 +41,14 @@ def supports_relative_motion(agent):
     )
 
 
+def motion_capabilities(agent):
+    robot = getattr(agent, "robot", None)
+    getter = getattr(robot, "get_emet_session", None)
+    session = getter() if callable(getter) else None
+    caps = session.get("capabilities") if isinstance(session, dict) else None
+    return caps if isinstance(caps, dict) else {}
+
+
 def execute_relative_motion(agent, tool, value):
     """Never execute unchecked motion or manufacture a target object."""
     if tool not in {"move_forward", "rotate_base"}:
@@ -56,6 +64,9 @@ def execute_relative_motion(agent, tool, value):
             tool, data={"requested": value, "execution_started": False, "no_op": True, "measured_body_delta_xyt": None}
         )
     if not supports_relative_motion(agent):
+        return response(tool, code="validated_motion_unavailable")
+    caps = motion_capabilities(agent)
+    if tool == "rotate_base" and caps.get("observed_only") and not caps.get("turn_in_place"):
         return response(tool, code="validated_motion_unavailable")
     # Recovery tools consume the current navigation attempt, not a private
     # receipt. Replace its identity so old floor captures cannot certify it.
@@ -87,15 +98,25 @@ def execute_relative_motion(agent, tool, value):
                 },
             )
         execution_started = True
-        ok, reason = agent._execute_validated_waypoints([goal], agent._find_phase_nav_timeout())
+        turn_policy = tool == "rotate_base" and caps.get("turn_in_place")
+        terminal = {}
+        if turn_policy:
+            ok = agent.robot.move_base_to(
+                goal, world_frame=True, blocking=True,
+                navigation_policy="turn_in_place", timeout=agent._find_phase_nav_timeout(),
+            )
+            terminal = getattr(agent.robot, "_command_receipt", None) or {}
+            reason = terminal.get("reason")
+        else:
+            ok, reason = agent._execute_validated_waypoints([goal], agent._find_phase_nav_timeout())
         end = np.asarray(agent._current_planning_xyt(), dtype=float)
         measured, arrived = relative_motion_progress(
             start,
             end,
             tool,
             value,
-            float(getattr(agent, "pos_err_threshold", 0.02)),
-            float(getattr(agent, "rot_err_threshold", 0.03)),
+            0.03 if turn_policy else float(getattr(agent, "pos_err_threshold", 0.02)),
+            0.08 if turn_policy else float(getattr(agent, "rot_err_threshold", 0.03)),
         )
         if ok is True and not arrived:
             ok, reason = False, "motion_arrival_unconfirmed"
@@ -107,6 +128,7 @@ def execute_relative_motion(agent, tool, value):
                 "execution_started": True,
                 "measured_body_delta_xyt": measured,
                 "goal_world_xyt": goal.tolist(),
+                **({"turn_receipt": terminal} if turn_policy else {}),
             },
         )
     except Exception as exc:

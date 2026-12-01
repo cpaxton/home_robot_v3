@@ -739,8 +739,11 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
             return "Invalid degrees: must be finite."
         deg = float(np.clip(deg, -180.0, 180.0))
         agent = getattr(executor, "agent", None)
-        from emet.controller.dynamem.relative_motion import execute_relative_motion, supports_relative_motion
+        from emet.controller.dynamem.relative_motion import execute_relative_motion, motion_capabilities, supports_relative_motion
 
+        caps = motion_capabilities(agent)
+        if caps.get("observed_only") and (not supports_relative_motion(agent) or not caps.get("turn_in_place")):
+            return {"ok": False, "status": "validated_motion_unavailable", "execution_started": False}
         if supports_relative_motion(agent):
             receipt = execute_relative_motion(agent, "rotate_base", deg)
             if receipt.get("code") == "ok":

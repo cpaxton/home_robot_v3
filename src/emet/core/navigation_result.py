@@ -55,6 +55,7 @@ class NavigationPolicy:
 NAVIGATION_POLICIES = {
     "exploration": NavigationPolicy(0.07, 0.15),
     "precision": NavigationPolicy(0.02, 0.03),
+    "turn_in_place": NavigationPolicy(0.03, 0.08, max_corrections=0),
     "manipulation": NavigationPolicy(0.01, 0.015),
 }
 
@@ -69,6 +70,7 @@ class ArrivalMonitor:
 
     def __init__(self, context, policy, *, now):
         self.context = dict(context)
+        self.peak_xy_drift_m = 0.0
         self.policy = NAVIGATION_POLICIES[policy]
         self.last_sample_time = None
         self.last_fresh = now
@@ -96,6 +98,13 @@ class ArrivalMonitor:
         self.last_sample_time = sample_time
         self.last_fresh = now
         result["corrections"] = self.corrections
+        anchor = self.context.get("turn_anchor_xy")
+        if anchor is not None:
+            drift = math.hypot(pose[0] - anchor[0], pose[1] - anchor[1])
+            self.peak_xy_drift_m = max(self.peak_xy_drift_m, drift)
+            result["peak_xy_drift_m"] = self.peak_xy_drift_m
+            if self.peak_xy_drift_m > policy.xy_tolerance:
+                return "failed", {**result, "reason": "turn XY drift exceeded"}
         xy, yaw = result["xy_error"], result["yaw_error"]
         inside = status == "succeeded"
         if inside and stopped:

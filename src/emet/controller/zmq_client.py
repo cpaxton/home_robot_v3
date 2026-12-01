@@ -843,13 +843,13 @@ class StretchZmqClient(ZmqStreamPauseMixin, AbstractRobotClient):
         from emet.simulation.env_flags import env_sim_nav_teleport
 
         teleport = False
-        if env_sim_nav_teleport():
+        if navigation_policy != "turn_in_place" and env_sim_nav_teleport():
             next_action["nav_teleport"] = True
             teleport = True
         # MolmoSpaces Stretch: prefer free-joint teleport (wheel yaw is unreliable on iTHOR floors).
         sess = self.get_emet_session()
         caps = (sess or {}).get("capabilities") if isinstance(sess, dict) else None
-        if isinstance(caps, dict) and caps.get("teleport_base"):
+        if navigation_policy != "turn_in_place" and isinstance(caps, dict) and caps.get("teleport_base"):
             next_action["nav_teleport"] = True
             teleport = True
         if self._rerun:

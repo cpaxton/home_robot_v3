@@ -92,3 +92,18 @@ def test_manipulation_policy_requires_tighter_measured_arrival():
     for t in [.8,1.1]:
         assert update(m,t,pose=(.008,0,.01)) is None
     assert update(m,1.4,pose=(.008,0,.01))[0] == 'succeeded'
+
+
+def test_turn_policy_reports_peak_xy_drift_and_stops_before_arrival():
+    from emet.core.navigation_result import ArrivalMonitor
+
+    monitor = ArrivalMonitor(
+        {"resolved_goal": [1.0, 2.0, 0.5], "turn_anchor_xy": [1.0, 2.0]},
+        "turn_in_place",
+        now=0.0,
+    )
+    assert monitor.update([1.01, 2.0, 0.25], sample_time=0.1, now=0.1, stopped=False) is None
+    status, result = monitor.update([1.04, 2.0, 0.5], sample_time=0.2, now=0.2, stopped=False)
+    assert status == "failed"
+    assert result["reason"] == "turn XY drift exceeded"
+    assert result["peak_xy_drift_m"] > 0.03

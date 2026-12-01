@@ -156,3 +156,17 @@ def test_noop_motion_neither_executes_nor_charges_budget(tool, value):
     assert not out["data"]["execution_started"] and executor._n_nav == 0
     agent._filter_unsafe_nav_traj.assert_not_called()
     agent._execute_validated_waypoints.assert_not_called()
+
+
+def test_qualified_turn_uses_dedicated_policy_and_preserves_terminal_evidence():
+    agent = agent_fixture(arrived=False)
+    terminal = {"reason": "turn XY drift exceeded", "result": {"peak_xy_drift_m": 0.04, "stop_confirmed": True}}
+    agent.robot = SimpleNamespace(
+        get_emet_session=lambda: {"capabilities": {"turn_in_place": True, "observed_only": True}},
+        move_base_to=MagicMock(return_value=False),
+        _command_receipt=terminal,
+    )
+    result = execute_relative_motion(agent, "rotate_base", 45)
+    agent._execute_validated_waypoints.assert_not_called()
+    assert agent.robot.move_base_to.call_args.kwargs["navigation_policy"] == "turn_in_place"
+    assert result["data"]["turn_receipt"] == terminal

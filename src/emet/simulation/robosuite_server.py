@@ -826,7 +826,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         jn = self._planar_base_joint_names()
         if snap is None or jn is None or int(snap.shape[0]) != 3:
             return
-        if getattr(self, "_observed_only", False):
+        if getattr(self, "_observed_only", False) or getattr(self, "_nav_turn", False):
             return
         from emet.simulation.physical_execution import audit_physical_action
 
@@ -1101,7 +1101,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             "capabilities": caps,
             "environment": env,
         }
+        if robot_name == "panda_omron":
+            caps["turn_in_place"] = True
         if getattr(self, "_observed_only", False):
+            caps["observed_only"] = True
             session["environment"] = {"kind": env.get("kind", "unknown")}
             for capability in (
                 "teleport_base", "sim_set_body_pose", "sim_set_joint_qpos",
@@ -2271,7 +2274,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 v0 = int(vadr)
                 self._mjdata.qvel[v0 : v0 + 6] = 0.0
             elif planar_aids is not None:
-                self._zero_base_free_joint_velocity()
+                if getattr(self, "_nav_turn", False):
+                    self._mjdata.ctrl[list(planar_aids)] = 0.0
+                else:
+                    self._zero_base_free_joint_velocity()
             # Refresh both idle snaps. Free-joint hold otherwise reverts to the spawn
             # pose on the next tick after velocity-drive arrival.
             self._snapshot_stationary_base_freejoint_pose()
@@ -2289,6 +2295,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         # yaw is already satisfied leaves the controller commanding nothing forever
         # (dist≈2*tol, eth≈0 → never reaches at_goal).
         wz = float(np.clip(self._nav_kp_theta * eth, -self._nav_w_max, self._nav_w_max))
+        if getattr(self, "_nav_turn", False):
+            from emet.simulation.planar_drive import turn_feedback_twist
+
+            vx, vy, wz = turn_feedback_twist((dx, dy), eth, (self._nav_v_max, self._nav_v_max, self._nav_w_max))
 
         if self._sim_nav_debug_enabled():
             self._nav_drive_debug_ticks += 1
@@ -2404,16 +2414,20 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         return self._contract_navigation_context
 
     def navigation_policy_names(self):
-        return ("exploration", "precision")
+        policies = ("exploration", "precision")
+        return (*policies, "turn_in_place") if self._spec.name == "panda_omron" else policies
 
     def navigation_policy_measurement(self):
         with self._mj_lock:
             base = self._mjdata.body(self._spec.base_link_name)
             upright = float(base.xmat[8])
+            stopped = self._at_goal and self._nav_goal_world is None
+            if stopped and getattr(self, "_nav_turn", False):
+                stopped = self._turn_base_at_rest()
             return {
                 "pose": self.get_base_xyt(),
                 "timestamp": float(self._mjdata.time),
-                "stopped": self._at_goal and self._nav_goal_world is None,
+                "stopped": stopped,
                 "failure": "base posture unsafe" if not np.isfinite(upright) or upright < 0.98 else None,
             }
 
@@ -2427,17 +2441,39 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 context, self.get_base_xyt(), xy_tolerance=self._nav_tol_xy, yaw_tolerance=self._nav_tol_theta
             )
 
+    def _turn_base_at_rest(self) -> bool:
+        twist = np.empty(6)
+        mujoco.mj_objectVelocity(
+            self._mjmodel, self._mjdata, mujoco.mjtObj.mjOBJ_BODY,
+            self._mjmodel.body(self._spec.base_link_name).id, twist, 0,
+        )
+        return bool(np.linalg.norm(twist[3:5]) < 0.01 and abs(twist[2]) < 0.03)
+
     def cancel_navigation_command(self):
         with self._mj_lock:
             if self._mjdata is None:
                 return False
+            turn = getattr(self, "_nav_turn", False)
             self._nav_goal_world = None
             self._nav_yaw_slew = None
-            self._zero_base_free_joint_velocity()
-            self._snapshot_stationary_base_freejoint_pose()
-            self._snapshot_stationary_planar_base_qpos()
             self._at_goal = False
-            return True
+            if not turn:
+                self._zero_base_free_joint_velocity()
+                self._snapshot_stationary_base_freejoint_pose()
+                self._snapshot_stationary_planar_base_qpos()
+                return True
+            aids = self._planar_base_velocity_actuator_ids()
+            if aids is None:
+                return False
+            self._mjdata.ctrl[list(aids)] = 0.0
+            requested_at = float(self._mjdata.time)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self._mj_lock:
+                if self._mjdata.time > requested_at and self._turn_base_at_rest():
+                    return True
+            time.sleep(0.02)
+        return False
 
     def check_base_poses(self, poses):
         """Check current-scene geometry on private data without moving the robot."""
@@ -2645,9 +2681,16 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         init = np.zeros(3, dtype=np.float64)
                     wx, wy, wt, nav_meta = self._resolve_nav_goal_world_xyt(action, raw, init)
                     self._nav_yaw_slew = None
-                    nav_teleport = self._resolve_nav_teleport(action, raw)
+                    self._nav_turn = action.get("nav_policy") == "turn_in_place"
+                    if self._nav_turn:
+                        anchor = self.get_base_xyt()[:2]
+                        if np.linalg.norm(anchor - [wx, wy]) > 0.01:
+                            raise ValueError("turn start no longer matches the validated pose")
+                        wx, wy = map(float, anchor)
+                    nav_teleport = not self._nav_turn and self._resolve_nav_teleport(action, raw)
                     pure_yaw_planar = (
-                        not getattr(self, "_observed_only", False)
+                        not self._nav_turn
+                        and not getattr(self, "_observed_only", False)
                         and self._is_pure_yaw_relative(action, raw)
                         and self._planar_base_joint_names() is not None
                     )
@@ -2658,6 +2701,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         if nav_teleport
                         else ("yaw_slew" if pure_yaw_planar else "velocity_drive"),
                     }
+                    if self._nav_turn:
+                        self._contract_navigation_context.update(
+                            turn_anchor_xy=[wx, wy], motion_mode="turn_in_place",
+                        )
                     if pure_yaw_planar and not nav_teleport:
                         self._nav_goal_world = None
                         self._zero_base_free_joint_velocity()

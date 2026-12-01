@@ -1040,7 +1040,7 @@ class GenericZmqClient(ZmqStreamPauseMixin, AbstractRobotClient):
         # ``send_action(reliable=True)`` wait for the entire motion (Discord appears hung).
         # Client waits on ``at_goal`` below instead (same pattern as Stretch ``nav_blocking``).
         wait_s = float(timeout) if timeout is not None else 30.0
-        if env_sim_nav_teleport():
+        if navigation_policy != "turn_in_place" and env_sim_nav_teleport():
             warn_sim_nav_env_flags()
             action["nav_teleport"] = True
             wait_s = min(wait_s, 3.0)

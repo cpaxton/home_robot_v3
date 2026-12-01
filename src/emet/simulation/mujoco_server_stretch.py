@@ -13,6 +13,7 @@
 
 import copy
 import threading
+import os
 import time
 import timeit
 from pathlib import Path
@@ -389,6 +390,15 @@ class MujocoZmqServer(BaseZmqServer):
             self.is_done = False
             v_cmd, w_cmd = self.controller.compute_control()
             done = self.controller.is_done()
+            if getattr(self, "_nav_turn", False):
+                from emet.core.navigation_result import NAVIGATION_POLICIES
+
+                policy = NAVIGATION_POLICIES["turn_in_place"]
+                yaw_error = float(self.xyt_goal[2] - base_xyt[2])
+                yaw_error = float(np.arctan2(np.sin(yaw_error), np.cos(yaw_error)))
+                done = abs(yaw_error) <= policy.yaw_tolerance
+                v_cmd = 0.0
+                w_cmd = 0.0 if done else float(np.clip(2.0 * yaw_error, -0.8, 0.8))
             if thresholds is not None and self._precision_xy_acquired and not done and v_cmd == 0 and w_cmd != 0:
                 # Wheel/contact asymmetry can translate the base during a turn.
                 # Correct the forward component of position error continuously
@@ -479,7 +489,7 @@ class MujocoZmqServer(BaseZmqServer):
         return self._contract_navigation_context
 
     def navigation_policy_names(self):
-        return ("exploration", "precision", "manipulation")
+        return ("exploration", "precision", "manipulation", "turn_in_place")
 
     def navigation_policy_measurement(self):
         status = self._status
@@ -745,6 +755,7 @@ class MujocoZmqServer(BaseZmqServer):
         else:
             env = {"kind": "stretch_default_scene"}
         caps: dict[str, Any] = {
+            "turn_in_place": True,
             "teleport_base": self._is_molmospaces_session() and molmospaces_nav_teleport_enabled(),
             "depth": self._cameras_enabled,
             "num_cameras": 2 if self._cameras_enabled else 0,
@@ -781,6 +792,12 @@ class MujocoZmqServer(BaseZmqServer):
                 head.source,
             )
             caps["head_motion"] = head.as_dict()
+        if os.environ.get("EMET_SIM_OBSERVED_ONLY") == "1":
+            caps.update(observed_only=True, teleport_base=False, sim_set_body_pose=False, sim_set_joint_qpos=False)
+            session["environment"] = {"kind": env_kind}
+            session.pop("spawn_floor_map", None)
+            session.pop("scene_source_basename", None)
+            return session
         self._articulation_model = gt_model
         attach_sim_object_placements_to_session(
             session,
@@ -924,6 +941,10 @@ class MujocoZmqServer(BaseZmqServer):
     def _attach_emet_session(self, message: dict[str, Any]) -> dict[str, Any]:
         if self._emet_session is None:
             return message
+        if os.environ.get("EMET_SIM_OBSERVED_ONLY") == "1":
+            message[EMET_ZMQ_SESSION_KEY] = copy.deepcopy(self._emet_session)
+            message["sim_base_pose_query"] = False
+            return message
         with self._articulation_lock:
             if self._emet_session is not None:
                 self._refresh_articulation_state()
@@ -967,6 +988,8 @@ class MujocoZmqServer(BaseZmqServer):
         This checks full robot contacts at each endpoint, not a swept base path.
         The parent XML/default pose is never used as a live measurement.
         """
+        if os.environ.get("EMET_SIM_OBSERVED_ONLY") == "1":
+            raise ValueError("simulator collision queries are disabled")
         import mujoco
 
         from emet.simulation.teleport_collision import teleport_endpoint_contacts
@@ -992,6 +1015,12 @@ class MujocoZmqServer(BaseZmqServer):
     @override
     def handle_action(self, action: dict[str, Any]):
         """Handle the action received from the client."""
+        observed_only = os.environ.get("EMET_SIM_OBSERVED_ONLY") == "1"
+        if observed_only and (action.get("nav_teleport") or any(key in action for key in (
+            EMET_ACTION_MUJOCO_GROUND_TRUTH_KEY, EMET_ACTION_SIM_SET_BODY_POSE_KEY,
+            EMET_ACTION_SIM_SET_JOINT_QPOS_KEY,
+        ))):
+            raise ValueError("privileged simulator action is disabled")
         from emet.simulation.physical_execution import audit_physical_action
 
         audit_physical_action(
@@ -1137,6 +1166,7 @@ class MujocoZmqServer(BaseZmqServer):
 
                 if env_sim_nav_teleport():
                     nav_teleport = True
+            nav_teleport = nav_teleport and not observed_only
             raw = np.asarray(action["xyt"], dtype=np.float64).reshape(-1)[:3]
             if nav_world and not relative_motion:
                 world = raw
@@ -1152,6 +1182,16 @@ class MujocoZmqServer(BaseZmqServer):
                 "frame": "episode",
                 "motion_mode": "teleport" if nav_teleport else "velocity_drive",
             }
+            self._nav_turn = action.get("nav_policy") == "turn_in_place"
+            if self._nav_turn:
+                anchor = np.asarray(self.get_base_pose())[:2]
+                if np.linalg.norm(anchor - goal_episode[:2]) > 0.01:
+                    raise ValueError("turn start no longer matches the validated pose")
+                goal_episode[:2] = anchor
+                nav_teleport = False
+                self._contract_navigation_context.update(
+                    resolved_goal=goal_episode.tolist(), turn_anchor_xy=anchor.tolist(), motion_mode="turn_in_place",
+                )
             if nav_teleport:
                 if self._teleport_base_world(world):
                     self.active = False

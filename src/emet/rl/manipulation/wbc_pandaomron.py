@@ -42,7 +42,7 @@ from emet.controller.manipulation.wbc_profiles import (
 from emet.rl.manipulation.models import set_wbc_payload
 from emet.rl.manipulation.wbc_contact import ContactReading, MuJoCoContactSensor
 from emet.rl.manipulation.wbc_env import WbcPerturbation
-from emet.simulation.planar_drive import compensate_planar_stiction
+from emet.simulation.planar_drive import compensate_planar_stiction, turn_feedback_twist
 
 _BASE_JOINTS = (
     "mobilebase0_joint_mobile_forward",
@@ -331,10 +331,7 @@ class PandaOmronWbcBackend:
                     wz = float(np.sign(yaw_error) * min(self._base_limits[2], max(0.3, 2.0 * abs(yaw_error))))
                 base_command = np.array([vx, vy, wz])
                 if self.base_goal_mode == "turn_in_place":
-                    base_command = np.clip(
-                        [2.0 * forward, 2.0 * lateral, 2.0 * yaw_error],
-                        -self._base_limits, self._base_limits,
-                    )
+                    base_command = turn_feedback_twist((forward, lateral), yaw_error, self._base_limits)
         else:
             base_command = np.zeros(3)
         bias = np.asarray(self.data.qfrc_bias[self._arm_v], dtype=np.float64)

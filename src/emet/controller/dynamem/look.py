@@ -574,9 +574,13 @@ def maybe_save_rerun_recording(self) -> None:
 
 
 def rotate_in_place(self, *, n_steps: int | None = None):
-    from emet.controller.dynamem.relative_motion import execute_relative_motion, supports_relative_motion
+    from emet.controller.dynamem.relative_motion import execute_relative_motion, motion_capabilities, supports_relative_motion
 
     self._last_scan_turn = None
+    caps = motion_capabilities(self)
+    if caps.get("observed_only") and (not supports_relative_motion(self) or not caps.get("turn_in_place")):
+        self._last_scan_turn = {"code": "validated_motion_unavailable", "data": {"execution_started": False}}
+        return False
     self.announce_action("Looking around: rotating in place")
     nav_timeout = self._find_phase_nav_timeout()
     self.maybe_save_rerun_recording()
@@ -629,7 +633,16 @@ def rotate_in_place(self, *, n_steps: int | None = None):
             )
             if moved is False or moved is None:
                 raise RuntimeError("Mapping scan turn failed; refusing to count the unchanged view as a new heading")
+        sequence = getattr(self.robot, "_seq_id", None)
         wait_post_motion_obs(self.robot, nav_timeout)
+        if caps.get("observed_only") and (
+            not isinstance(sequence, int) or getattr(self.robot, "_seq_id", sequence) <= sequence
+        ):
+            self._last_scan_turn = {
+                "code": "stale_navigation_observation",
+                "data": {"execution_started": True, "turn": self._last_scan_turn},
+            }
+            return False
         _capture()
         if step_i in (2, 6):
             self.announce_action(f"Looking around: scan step {step_i + 2}/{n_steps}")
