@@ -232,6 +232,7 @@ def load_runtime_from_cli(
     agent_config: str | None = None,
     dynav_config: str | None = None,
     robot: str | None = None,
+    robot_from_default: bool | None = None,
     robot_ip: str = "127.0.0.1",
     connection: str | None = None,
     port_offset: int = 0,
@@ -241,7 +242,8 @@ def load_runtime_from_cli(
     extra_mapping: dict[str, Any] | None = None,
 ) -> RuntimeContext:
     """Load config and resolve robot/host/parameters."""
-    robot_from_default = robot is None or ctx.get_parameter_source("robot") == ParameterSource.DEFAULT
+    if robot_from_default is None:
+        robot_from_default = robot is None or ctx.get_parameter_source("robot") == ParameterSource.DEFAULT
     host_from_default = ctx.get_parameter_source("robot_ip") == ParameterSource.DEFAULT
     if force_localhost:
         # ``--start-sim`` / local Habitat: do not inherit Herman connection host.

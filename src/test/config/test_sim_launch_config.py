@@ -53,6 +53,35 @@ def test_load_robocasa_yaml():
     assert "PickPlaceCounterToCabinet" in argv
 
 
+@pytest.mark.parametrize("robot_flag", [[], ["--robot", "PandaOmron"], ["--robot", "stretch"]])
+def test_agent_start_sim_uses_robocasa_robot_and_ports(tmp_path, monkeypatch, robot_flag):
+    from click.testing import CliRunner
+
+    from emet.app import run_agent
+    from emet.simulation import sim_subprocess
+
+    config = tmp_path / "sim.yaml"
+    config.write_text("kind: robocasa\nrobot: PandaOmron\nport_offset: 11\n")
+    launches = []
+    agents = []
+    monkeypatch.setattr(sim_subprocess, "spawn_mujoco_server_subprocess", lambda cfg, **_: launches.append(cfg))
+    monkeypatch.setattr(run_agent, "run_agent_with_robot", lambda **kwargs: agents.append(kwargs))
+    result = CliRunner().invoke(
+        run_agent.main,
+        ["--start-sim", "--sim-config", str(config), "--no-llm", "--no-discord", *robot_flag],
+    )
+
+    if robot_flag == ["--robot", "stretch"]:
+        assert result.exit_code == 2
+        assert "does not match sim robot" in result.output
+        assert not launches and not agents
+        return
+
+    assert result.exit_code == 0, result.exception
+    assert launches[0].robot == agents[0]["robot"] == "panda_omron"
+    assert launches[0].port_offset == agents[0]["port_offset"] == 11
+
+
 def test_load_innate_mars_default_table_yaml():
     cfg = load_sim_launch_config_from_path("configs/sim/innate_mars.yaml")
     assert isinstance(cfg, SimLaunchDefaultMujoco)

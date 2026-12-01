@@ -29,6 +29,7 @@ ROBOT_REGISTRY = {
     "yor": "emet.robots.yor",
     "nori": "emet.robots.nori",  # Nori A3 bimanual mobile manipulator
     "panda_omron": "emet.robots.panda_omron",  # RoboCasa benchmark Panda + Omron base
+    "pandaomron": "emet.robots.panda_omron",  # Native RoboSuite spelling
     "nori_a3": "emet.robots.nori",
 }
 

@@ -220,6 +220,25 @@ emet serve robocasa
 # or: emet serve mujoco --scene robocasa
 ```
 
+To exercise the shared agent and TAMP tools with Panda Omron, launch the sink
+task and ask the agent to pick and place the object:
+
+```bash
+EMET_GT_TEACHER=0 emet run agent --start-sim --headless --no-discord \
+  --sim-config configs/sim/robocasa_pick_place_panda_omron_sink.yaml \
+  -c "Pick the object from the counter and place it in the sink."
+```
+
+Use `configs/sim/robocasa_pick_place_panda_omron.yaml` for the cabinet task
+and name the cabinet in the command. The sim config supplies the robot and port
+offset for both processes. Use `--port-offset` to override the configured offset.
+
+This command exercises the agent route through the position-servo RoboCasa
+scene. The separate [WBC carry harness](wbc.md) uses a torque-controlled
+RoboCasa environment and privileged approach, grasp, and placement targets.
+The shared agent launcher currently reports tool outcomes. A benchmark run
+needs RoboCasa's native task predicate evaluated against the final state.
+
 If startup fails with **`Did not find style that matches "Sink025" for fixture type "sink"`**, the **LightWheel fixture pack** (`fixtures_lw`) is missing. The base fixtures zip alone is not enough for generated kitchen styles. From the project root:
 
 ```bash
