@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from emet.controller.manipulation.carry_retention import CarryGuard
 from emet.controller.manipulation.wbc_profiles import pandaomron_sim_profile
 from emet.rl.manipulation.wbc_env import OBSERVATION_LAYOUT_VERSION, WbcGymEnv
 from emet.rl.manipulation.wbc_robocasa_panda import RoboCasaPandaBackend
@@ -436,52 +437,19 @@ class _SlipOracle:
         return translation, rotation, above_threshold
 
 
-class _CarryGuard:
-    """Monitor a previously confirmed grasp with robot feedback."""
-
-    def __init__(self, observation, *, force_n: float, control_dt: float) -> None:
-        gripper = observation.arms[0].gripper
-        assert gripper is not None
-        self.initial_gap = abs(gripper.position[0] - gripper.position[1])
-        self.force_n = force_n
-        self.control_dt = control_dt
-        self.bad_steps = 0
-        self.paused_steps = 0
-        self.peak_wrist_error_m = 0.0
-        self.minimum_finger_force_n = float("inf")
-        self.reason: str | None = None
+class _CarryGuard(CarryGuard):
+    """Standalone benchmark wrapper for optional simulator oracle braking."""
 
     def update(self, observation, *, oracle_slip: bool = False) -> str | None:
-        arm = observation.arms[0]
-        gripper = arm.gripper
-        assert gripper is not None and arm.ee_target is not None
-        force = min(gripper.force, default=0.0)
-        gap = abs(gripper.position[0] - gripper.position[1])
-        error = float(np.linalg.norm(np.asarray(arm.ee_pose[:3]) - arm.ee_target[:3]))
-        angle = float((Rotation.from_quat(arm.ee_target[3:]) * Rotation.from_quat(arm.ee_pose[3:]).inv()).magnitude())
-        self.peak_wrist_error_m = max(self.peak_wrist_error_m, error)
-        self.minimum_finger_force_n = min(self.minimum_finger_force_n, force)
-        last_reason = self.reason
-        suspect_grasp = force < self.force_n or gap < self.initial_gap - 0.004
         if oracle_slip:
-            self.reason = "oracle_slip"
-        elif suspect_grasp:
-            self.reason = "suspected_slip"
-        elif error > 0.05 or angle > 0.25:
-            self.reason = "wrist_tracking_error"
-        else:
-            self.reason = None
-        if self.reason is None:
-            self.bad_steps = 0
-        else:
-            self.bad_steps = self.bad_steps + 1 if self.reason == last_reason else 1
-        self.paused_steps += int(self.reason is not None)
-        return self.reason
+            return self._record("oracle_slip")
+        return super().update(observation)
 
     @property
     def should_abort(self) -> bool:
-        limit_s = 0.2 if self.reason in ("suspected_slip", "oracle_slip") else 1.0
-        return self.bad_steps >= int(np.ceil(limit_s / self.control_dt))
+        if self.reason == "oracle_slip":
+            return self.bad_steps >= int(np.ceil(0.2 / self.control_dt))
+        return super().should_abort
 
 
 def _run_base(

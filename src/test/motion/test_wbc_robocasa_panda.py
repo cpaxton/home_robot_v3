@@ -237,7 +237,7 @@ def test_transport_snapshot_replays_physics_from_the_saved_state(tmp_path):
 def test_carry_guard_pauses_for_tracking_error_and_aborts_on_persistent_slip():
     from types import SimpleNamespace
 
-    from emet.app.wbc_robocasa_pick_place import _CarryGuard
+    from emet.controller.manipulation.carry_retention import CarryGuard
 
     def observation(*, error_m=0.0, jaw_gap=0.05, force=(20.0, 20.0)):
         gripper = SimpleNamespace(position=(jaw_gap / 2, -jaw_gap / 2), force=force)
@@ -245,7 +245,7 @@ def test_carry_guard_pauses_for_tracking_error_and_aborts_on_persistent_slip():
                               ee_pose=(error_m, 0, 0, 0, 0, 0, 1))
         return SimpleNamespace(arms=(arm,))
 
-    guard = _CarryGuard(observation(), force_n=1.0, control_dt=0.05)
+    guard = CarryGuard(observation(), force_n=1.0, control_dt=0.05)
     assert guard.update(observation(error_m=0.06)) == "wrist_tracking_error"
     assert not guard.should_abort
     assert guard.update(observation()) is None
