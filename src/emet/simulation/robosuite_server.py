@@ -1309,7 +1309,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         try:
             with self._mj_lock:
                 if data is self._mjdata and self._mjmodel is not None and self._planar_base_joint_names() is not None:
-                    mujoco.mj_forward(self._mjmodel, data)
+                    mujoco.mj_kinematics(self._mjmodel, data)
                 xpos = data.body(base_name).xpos
                 xmat = data.body(base_name).xmat.reshape(3, 3)
                 theta = np.arctan2(xmat[1, 0], xmat[0, 0])
@@ -2238,18 +2238,12 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         dx, dy = wx - cx, wy - cy
         dist = float(np.hypot(dx, dy))
         eth = float(np.arctan2(np.sin(wt - ct), np.cos(wt - ct)))
-        if self._sim_nav_debug_enabled() and dist > 1.0:
+        if self._sim_nav_debug_enabled():
             self._nav_drive_debug_ticks += 1
-            if self._nav_drive_debug_ticks % 40 == 1:
+            if self._nav_drive_debug_ticks % 100 == 1:
                 logger.info(
-                    "[sim_nav] driving dist=%.2fm goal=(%.3f,%.3f) base=(%.3f,%.3f) v_cmd~(%.2f,%.2f)",
-                    dist,
-                    wx,
-                    wy,
-                    cx,
-                    cy,
-                    dx * self._nav_kp_xy,
-                    dy * self._nav_kp_xy,
+                    "[sim_nav] sim_t=%.3f distance=%.3f yaw_error=%.3f base=%s contacts=%d",
+                    float(self._mjdata.time), dist, eth, cur.tolist(), int(self._mjdata.ncon),
                 )
         if dist < self._nav_tol_xy and abs(eth) < self._nav_tol_theta:
             self._nav_drive_debug_ticks = 0
@@ -2333,9 +2327,16 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                     except np.linalg.LinAlgError:
                         v_joint, *_ = np.linalg.lstsq(M, v_world, rcond=None)
                     qxd, qyd = float(v_joint[0]), float(v_joint[1])
-            self._mjdata.ctrl[ax] = qxd
-            self._mjdata.ctrl[ay] = qyd
-            self._mjdata.ctrl[aw] = qdot_yaw
+            rates = (qxd, qyd, qdot_yaw)
+            if getattr(self._spec, "name", None) == "panda_omron":
+                from emet.simulation.planar_drive import compensate_planar_stiction
+
+                dofs = self._mjmodel.jnt_dofadr[self._mjmodel.actuator_trnid[list(planar_aids), 0]]
+                gain = np.abs(self._mjmodel.actuator_gainprm[list(planar_aids), 0])
+                friction = self._mjmodel.dof_frictionloss[dofs]
+                bias = np.divide(friction, gain, out=np.zeros(3), where=gain > 1e-6)
+                rates = compensate_planar_stiction(rates, bias)
+            self._mjdata.ctrl[[ax, ay, aw]] = rates
 
     def _step_controlled_physics_once(self) -> None:
         """Apply stationary holds, then navigation control, then one MuJoCo step.
@@ -2969,12 +2970,14 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             self._ctrl_debug_emit_apply_logs = True
             logger.info("[mujoco_ctrl_debug] headless _sim_loop: apply logging enabled")
         try:
+            period = 1.0 / self.simulation_rate
             while self._running:
+                started = time.monotonic()
                 self._step_physics_tick()
                 if self._max_sim_steps is not None and self._physics_steps_executed >= self._max_sim_steps:
                     logger.info(f"MuJoCo step limit reached (--steps {self._max_sim_steps}); stopping simulation loop.")
                     break
-                time.sleep(1 / self.simulation_rate)
+                time.sleep(max(0.0, period - (time.monotonic() - started)))
         except Exception as exc:
             self._physics_error = exc
             raise

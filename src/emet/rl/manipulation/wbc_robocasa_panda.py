@@ -41,6 +41,7 @@ from emet.controller.manipulation.wbc_profiles import (
 )
 from emet.rl.manipulation.wbc_contact import ContactReading, MuJoCoContactSensor
 from emet.rl.manipulation.wbc_pandaomron import _READY_Q, _READY_TORSO
+from emet.simulation.planar_drive import compensate_planar_stiction
 
 _ARM_JOINTS = tuple(f"robot0_joint{i}" for i in range(1, 8))
 _ARM_ACTUATORS = tuple(f"robot0_torq_j{i}" for i in range(1, 8))
@@ -523,11 +524,7 @@ class RoboCasaPandaBackend:
         qdot_des = self._body_twist_to_joint_vel(
             float(self._base_command[0]), float(self._base_command[1]), float(self._base_command[2])
         )
-        base_ctrl = np.where(
-            np.abs(qdot_des) > 1e-3,
-            qdot_des + self._base_stiction_ctrl * np.tanh(qdot_des / 0.015),
-            0.0,
-        )
+        base_ctrl = compensate_planar_stiction(qdot_des, self._base_stiction_ctrl)
         for actuator, value in zip(self._base_act, base_ctrl, strict=True):
             low, high = self.model.actuator_ctrlrange[actuator]
             self.data.ctrl[actuator] = float(np.clip(value, low, high))
