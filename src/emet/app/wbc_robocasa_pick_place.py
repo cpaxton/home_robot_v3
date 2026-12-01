@@ -27,6 +27,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from emet.controller.manipulation.carry_retention import CarryGuard
 from emet.controller.manipulation.wbc_profiles import pandaomron_sim_profile
+from emet.eval.robocasa_scoring import native_success_after_settle
 from emet.rl.manipulation.wbc_env import OBSERVATION_LAYOUT_VERSION, WbcGymEnv
 from emet.rl.manipulation.wbc_robocasa_panda import RoboCasaPandaBackend
 from emet.rl.manipulation.wbc_training import WbcPPO
@@ -1382,12 +1383,16 @@ def main(argv: list[str] | None = None) -> int:
             label="retreat",
         )
 
+        def advance_scoring_hold() -> bool:
+            _, _, terminated, truncated, _ = wbc.step(action())
+            return not (terminated or truncated)
+
+        task_success = native_success_after_settle(
+            env._check_success, lambda: float(env.sim.data.time), advance_scoring_hold
+        )
         final_pos, _ = _body_pose(env, args.object_body)
         displacement = float(np.linalg.norm(final_pos - object_pos))
         placement_error = float(np.linalg.norm(final_pos[:2] - place_xy))
-        task_success = bool(env._check_success()) if hasattr(env, "_check_success") else (
-            displacement > 0.05 and placement_error < 0.25
-        )
         summary.update(
             {
                 "object_final": [round(float(v), 4) for v in final_pos],
