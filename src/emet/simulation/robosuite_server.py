@@ -2238,13 +2238,6 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         dx, dy = wx - cx, wy - cy
         dist = float(np.hypot(dx, dy))
         eth = float(np.arctan2(np.sin(wt - ct), np.cos(wt - ct)))
-        if self._sim_nav_debug_enabled():
-            self._nav_drive_debug_ticks += 1
-            if self._nav_drive_debug_ticks % 100 == 1:
-                logger.info(
-                    "[sim_nav] sim_t=%.3f distance=%.3f yaw_error=%.3f base=%s contacts=%d",
-                    float(self._mjdata.time), dist, eth, cur.tolist(), int(self._mjdata.ncon),
-                )
         if dist < self._nav_tol_xy and abs(eth) < self._nav_tol_theta:
             self._nav_drive_debug_ticks = 0
             if self._sim_nav_debug_enabled():
@@ -2282,6 +2275,31 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         # yaw is already satisfied leaves the controller commanding nothing forever
         # (dist≈2*tol, eth≈0 → never reaches at_goal).
         wz = float(np.clip(self._nav_kp_theta * eth, -self._nav_w_max, self._nav_w_max))
+
+        if self._sim_nav_debug_enabled():
+            self._nav_drive_debug_ticks += 1
+            if self._nav_drive_debug_ticks % 100 == 1:
+                body_id = self._mjmodel.body(self._spec.base_link_name).id
+                measured = np.empty(6)
+                mujoco.mj_objectVelocity(
+                    self._mjmodel, self._mjdata, mujoco.mjtObj.mjOBJ_BODY, body_id, measured, 0
+                )
+                root = self._mjmodel.body_rootid[body_id]
+                contacts = []
+                for contact in self._mjdata.contact:
+                    a, b = int(contact.geom1), int(contact.geom2)
+                    if a < 0 or b < 0:
+                        continue
+                    bodies = self._mjmodel.geom_bodyid[[a, b]]
+                    roots = self._mjmodel.body_rootid[bodies]
+                    if np.count_nonzero(roots == root) != 1:
+                        continue
+                    contacts.append(tuple(self._mjmodel.body(int(body)).name for body in bodies))
+                logger.info(
+                    f"[sim_nav] sim_t={self._mjdata.time:.3f} distance={dist:.3f} yaw_error={eth:.3f} "
+                    f"commanded_twist={(vx, vy, wz)!r} "
+                    f"measured_twist={measured[[3, 4, 2]].tolist()!r} robot_contacts={sorted(set(contacts))!r}"
+                )
 
         if free_addrs is not None:
             _, vadr = free_addrs
