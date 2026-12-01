@@ -1,5 +1,36 @@
 # Living TODOs (small / near-term)
 
+## RoboCasa benchmark landing + regression gates (2026-11-26)
+
+Plan: [RoboCasa benchmark landing + regression gates](docs/plans/robocasa_benchmark_landing_20261126.md) · Next-stage no-GT & DAgger plan: [RoboCasa PandaOmron no-GT perception & task-posture DAgger](docs/plans/robocasa_no_gt_and_wbc_dagger_20261127.md).
+
+The stack is #264 (merged) → #265 (held) → #267 → #266. Landing code and claiming
+a benchmark are separate decisions: #265 may land as infrastructure only after
+Tier 0/1 pass; a task pass requires the new sink/cabinet gate with measured
+success and no GT actor inputs.
+
+- [x] Land #264.
+- [x] Land #265, #267, and #266 onto `main` (`cd1bfcee`).
+- [x] Full WBC clean suite replay (50×3, five robots) after #266: Mars 0.955,
+      Stretch 0.951, Sourccey 0.960, RB-Y1 1.000, Panda clean 0.942 / robust 0.978.
+- [ ] Old rby1 RoboCasa sink row via `emet jobs`; record success, release, and
+      displacement. Do not substitute the Panda reach smoke for this row.
+- [x] Panda RoboCasa reach adapter + loaded joint/Cartesian sweeps (20/20,
+      <=1.7 cm p95). Not task success.
+- [x] Panda RoboCasa multi-step mobile pick-place harness + dynamic-base teacher
+      qualification (#273, [report](docs/experiments/robocasa_pandaomron_pick_place_20261127.md)):
+      `7/7` `PickPlaceCounterToSink` and `4/4` `PickPlaceCounterToCabinet`
+      `env._check_success()` with 100% dynamic MuJoCo base driving (no teleport,
+      no weld). Privileged teacher targets only.
+- [ ] Task-posture BC/DAgger fine-tune of `pandaomron_robust` from
+      `run_wbc_robocasa_pick_place.py --save-rollout` so the learned RL-WBC
+      actor closes the top-down pregrasp gap (`2.19 rad` OOD wrist offset).
+- [ ] Observed (no-GT) RGB-D object/receptacle target provider + strict no-GT
+      benchmark gate on sink and cabinet; merged-scene adapters for
+      Stretch/Sourccey/RB-Y1.
+- [ ] Regenerate a valid `reached=False` hard-posture train/test split;
+      `hard_posture` remains `planned` until then.
+
 ## Next gate — current-main TAMP agent trial
 
 - [x] Land [#250](https://github.com/cpaxton/home_robot_v3/pull/250) and
@@ -24,6 +55,58 @@
       [#247](https://github.com/cpaxton/home_robot_v3/pull/247). The Stretch clock
       cache and grounding-range feedback are on main. Loaded episode timing and
       the safe closer-view Molmo check remain open below.
+
+## RoboCasa pick-place + failure-data pipeline (2026-11-25)
+
+Branch `feat/graded-conservatism`, rebased onto current `main`. Graded-conservatism
+refusals (margin / `relax_allowed` / `teleport_collision` / `unreachable`) and the
+RoboCasa `scene_tasks` branch are implemented; the remaining work is the grasp
+tracking fix, the failure-data training pipeline, and the open/close skill.
+
+- [x] `scene_tasks` RoboCasa branch: derive the active PickPlace task (object
+      `obj_main` + start/goal receptacles) from `environment.task` + GT placements,
+      semantic-only (opaque `task_ref`, no body IDs). Lives in
+      `chat_tamp.scene_tasks` on current `main`; handles Stove/Toaster/ToasterOven
+      task names and is deterministic with multiple cabinets. The teacher path
+      resolves the goal cabinet nearest the task object's start counter.
+- [x] Collision-free place approach: `_search_placement` selects from bounded
+      base rings and rejects blocked endpoints via `check_base_poses`.
+- [x] Failed-manip replay sink: `KinematicPickPlaceExecutor.last_attempt` (EE target,
+      observed EE/joint trace, `failure_mode`, planned waypoints) → `failure_record.py`
+      JSONL (`EMET_MANIP_FAILURE_DIR`, default `~/runs/emet/manip_failures`).
+- [x] `ik_failed` → `unreachable` (distinct from `tracking_timeout`) in TAMP `failure_code`.
+- [ ] **Failure-data pipeline (RL-WBC) — track to completion.** The sink currently
+      captures single attempts; the training loop still needs (a) episode/job/seed
+      correlation in each record, (b) object/receptacle categories + grasp target in
+      the context, (c) a loader/validation script, and (d) wiring into the in-flight
+      RL-WBC training data path. Do not treat the sink as done until the training side
+      consumes it. Status: `failure_dataset.py` + `wbc_calibration.py` cover the
+      loader/feedforward fit, and `wbc_training --feedforward` consumes it; episode/job
+      correlation and object/receptacle categories remain.
+- [x] Torso settle: re-command the final IK posture for a bounded settle before the
+      measured EE check (`_plan_and_execute_ee`). The recorded failure was PD lag, not
+      a joint limit: Galaxea `torso_joint1` range is −1.13..1.83 rad, so the planned
+      −0.25 is legal, and the observed 0.08 was the joint never arriving. Covered by
+      `test_final_posture_is_recommanded_until_the_torso_settles`.
+- [ ] **RoboCasa counter-height grasp — actuator authority, not planning.** The
+      no-VLM counter path now reaches execution: `scene_tasks` returns one
+      semantic task ref (e.g. `sugar_cube` → `cab`), the 5-radius approach ring
+      picks a clear 0.85 m side pose, and
+      `plan_pick_place` succeeds. Grasp still fails `pregrasp_tracking_failed`
+      (EE error 0.52 m) because torso2/3 settle ~0.4 rad short under the extended
+      arm while torso1/4 track. The Galaxea torso PD has `kp=150` with no gravity
+      compensation. An integral settle overcorrected (1.35 m) and was reverted.
+      Next: raise torso `kp`/`forcerange` in the MJCF (sim fidelity), or use the
+      longer-reach `robocasa_sourccey_counter_to_cab_mcts` row. `ik_failed`
+      reports `unreachable` (done) when IK genuinely cannot solve.
+- [ ] **RoboCasa pick-place end-to-end**: after the grasp fix, verify
+      `robocasa_rby1_floor_to_counter_mcts` / `robocasa_sourccey_counter_to_cab_mcts`
+      land within `success_radius_m`. `robocasa_pp_s1` (Stretch) is a teleport
+      plumbing row, not a grasp result.
+- [ ] **Open/close skill** (second RoboCasa foundational skill): kinematic open/close
+      primitive (grasp handle → rotate/translate along fixture joint) + `open_fixture` /
+      `close_fixture` tools; target OpenCabinet/CloseCabinet, OpenDrawer/CloseDrawer,
+      then OpenMicrowave/CloseMicrowave.
 
 ## Shared-agent and benchmark work
 
@@ -1185,6 +1268,50 @@ See the research roadmap in [the control runbook](docs/mars_reactive_rl.md#propr
 - [ ] Capture the placement command failure reason with private diagnostic logging.
       Resolve general motion failures before repeating the nine-trial readiness matrix.
       See `docs/experiments/tamp_api_readiness_20261005.md` and `docs/api/tamp.md`.
+
+## RL-WBC torque contract (2026-11-25)
+
+Design: [whole-body-rl-control.md](docs/plans/whole-body-rl-control.md). Schema v2
+supports multiple named arms, torso/head groups, per-arm grippers, and
+arbitrary arm DOF; the policy action is per-arm joint torque with a separate
+position-servo actuator adapter.
+
+- [x] Multi-arm schema, vector layout, per-arm reward, example Mars/Sourccey/RB-Y1/Stretch profiles.
+- [x] Training-ready contract: profile serialization/fingerprint, base/torso targets and reward, normalized action space, occupancy metadata, geodesic orientation tolerance.
+- [x] Position-servo adapter with torque/current/lead clipping and fail-closed actuator fields.
+- [x] Case-library fingerprint includes embodiment/schema; generator emits multi-arm scenarios.
+- [x] External innate-os MuJoCo smoke: adapter vs direct torque, clipping, gravity, contact telemetry. See [innate-sim-validation.md](docs/plans/innate-sim-validation.md).
+- [x] Action-boundary `clamp_action` for base velocity, joint torque, and gripper limits; per-joint `control_mode`; current-limit fail-closed.
+- [x] Innate OS prototype: typed `ArmCommand`/`ArmState`, high-rate state, capability manifest, robot-side adapter, sim effort/contact parity. Fork `cpaxton/innate-os` branch `feat/torque-wbc-interface`; fork PR [cpaxton/innate-os#1](https://github.com/cpaxton/innate-os/pull/1); not hardware-tested. See [innate-os-wbc-interface.md](docs/plans/innate-os-wbc-interface.md).
+- [x] True-torque adapter and bounded example gripper command channels.
+- [x] Contract-native Gym env, adapter-matched Mars MuJoCo backend, PPO trainer, profile-fingerprinted checkpoint, CUDA selection, resumable optimizer/metrics state, optional privileged-teacher BC warm start, BC-checkpoint eval, and BC-KL anchoring during PPO.
+- [x] Failure-record feedforward fit + bench-identification profile patch loader.
+- [x] DAgger subtask suite (arm/base/combined), actor-visited privileged labels, per-task evaluation, and best-checkpoint selection.
+- [ ] Bench-identify the Mars elbow (`kp_eff`, gravity, friction, current/torque, thermal limits). The tooling is in place; the hardware sweep remains.
+- [ ] Wire the adapter into the robot-side WBC transport.
+- [x] Sim-matched profiles for Mars, Stretch, Sourccey, RB-Y1 (Galaxea R1 proxy), and PandaOmron, with registry/MJCF validation.
+- [x] Direct-MuJoCo WBC plant adapters for Stretch/Sourccey/RB-Y1; Stretch/Sourccey/RB-Y1 backend sim tests pass.
+- [x] PandaOmron direct-MuJoCo plant composed from Robosuite Omron + Panda assets; arm/base teacher 1.0, combined 0.9.
+- [x] Stretch teacher/policy: raised collision-free ready pose, collision-filtered targets, chassis-riding combined goal, and a 5 s/8 s reach window; teacher 0.97, strict DAgger 0.951 held-out over 150 episodes/subtask (arm 0.927, base 1.0, combined 0.927). Artifact: `/tmp/opencode/wbc_stretch_combined/`.
+- [x] PandaOmron arm teacher: collision-free ready pose and 300/30 torque gains removed the 20 Hz limit cycle; arm/base 1.0, combined 0.9.
+- [x] PandaOmron policy: clean checkpoint re-gates to 0.942 held-out (the old 1.000 claim was not reproducible); the robust checkpoint is 0.978 and is the promoted policy. Artifacts: `logs/eval/wbc_multirobot_20261126/strict/`.
+- [x] Single-arm subtask suite for Sourccey/RB-Y1 (`arm_left`/`arm_right`/`combined_left`/`combined_right`).
+- [x] Home-posture resets for Sourccey/RB-Y1 removed the full-range joint distribution that made BC unlearnable.
+- [x] RB-Y1 full-suite policy: 1.000 held-out over 150 episodes/subtask (measured collisions and settled tracking). Artifact: `logs/eval/wbc_multirobot_20261126/strict/rby1/`.
+- [x] Sourccey full-suite policy: 0.960 held-out over 150 episodes/subtask (arms/base 1.0, combined_left 0.86–0.88, combined_right 0.90–0.96). Artifact: `logs/eval/wbc_multirobot_20261126/strict/sourccey/`.
+- [ ] Hard-case/failure-posture DAgger gate: #267 is merged, but the current sink still has only one genuine `reached=False` failure (019); records 014–018 are stale successful-grasp attempts from place failures. Train split is empty, 019 is evaluation-only, and the earlier 5/5/1/1 claim is retracted. Generate new genuine failures from post-#267 benchmark/TAMP runs, export train/test, then retrain layout v4.
+- [x] PandaOmron RoboCasa reach adapter: native `PickPlaceCounterToCabinet` smoke tracks an 8 cm target to 1.3 cm / 0.029 rad after a 0.45 m chassis backoff. Not task success; see `docs/experiments/wbc_robocasa_20261126.md`.
+- [x] RoboCasa privileged teacher (joint PD + Cartesian fallback) and a loaded 20-episode reach sweep: 20/20, position mean 1.13 cm, p95 1.67 cm; loaded observations/teacher labels at `/tmp/opencode/wbc_robocasa_sweep_policy/loaded_data.npz`.
+- [x] RoboCasa Cartesian-offset reach sweep: 20/20, mean 0.87 cm, p95 1.54 cm; loaded data at `/tmp/opencode/wbc_robocasa_sweep_cartesian/`.
+- [x] Measured collision provenance for Stretch/Sourccey/RB-Y1/RoboCasa; coverage rows require `collision_measured=True` and missing metrics fail closed.
+- [x] Settled tracking window (last 10 steps) with final/max reporting; checkpoint task contracts and explicit legacy stamping; RoboCasa base/EE frames share the reset-anchored yaw.
+- [x] Register the native PandaOmron RoboCasa adapter and resolve profile EE/gripper aliases in both Panda plants.
+- [x] PandaOmron RoboCasa task-target bridge scaffold: object/cabinet pose extraction, IK-derived pregrasp/grasp/lift/place/retreat targets, teacher/policy task sweep, and 510 samples of force-bearing loaded task data. Development result: 4/10 teacher task success (mango, canned food, condiment bottle, lemon wedge); force-aware close, slip/terminal diagnostics, and four full transfers. The previous "closed cabinets" were mostly open (one door 73–90%); the bridge now accepts any door ≥70% and records `door_states`. Failures: 4 grasp, 2 slip. The earlier 728-sample BC fine-tune still gave 0/3 and worse post-pregrasp tracking; a success-only BC run (1,354 samples from 4 successful teacher episodes, val MSE 0.039) was also 0/3 with 0.9–1.4 m grasp-center errors. The new data includes measured contact and phase-derived intent labels. Do not promote teacher-only BC; use DAgger from policy-visited states.
+- [ ] Task-target completion: collision-aware base/cabinet place planning, grasp retention, and a contact-aware layout retrain before calling this a task-success gate. Two-round task DAgger (3,323 aggregated samples) remained 0/3; teacher-only BC and DAgger on the free-space actor are both negative.
+- [ ] RoboCasa task-target bridge (object/receptacle/grasp targets and base goals) and merged-scene adapters for Stretch/Sourccey/RB-Y1; the generic hook stays fail-closed until a task adapter registers.
+- [x] Train and strictly gate free-space torque actors for Mars, Stretch, Sourccey, RB-Y1, and PandaOmron. All promoted policies pass the multirobot/Panda coverage gates; measured collisions and settled tracking are required. The clean Panda checkpoint is not promoted (combined base/arm 0.827 < 0.85).
+- [ ] Contact-aware layout-v4 retrain: the promoted checkpoints are v2/v3 policies migrated with zeroed contact and gripper-target inputs. Train with measured wrist wrench/finger force and commanded gripper targets before claiming contact/carry/shelf capability.
+- [ ] Decide gripper force vs position and RB-Y1 torso/base actuator modes.
 
 ## TAMP agent execution follow-up (2026-09-29)
 

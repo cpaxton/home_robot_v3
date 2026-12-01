@@ -19,6 +19,7 @@ See also [MolmoSpaces](molmospaces.md) for install and CLI usage.
 | Variable | Used by | Purpose |
 |----------|---------|---------|
 | `PYTHONPATH` | `emet.utils.pythonpath` (CLI bootstrap, sim `Popen`, `mujoco_server`) | Standard import path. `emet` strips ROS entries and prepends `src/` plus **this venv’s** `python{tag}/site-packages` only (not every `python*` glob). See [pythonpath.md](pythonpath.md). |
+| `EMET_GT_TEACHER` | TAMP / RoboCasa teacher | unset — `1` enables the explicit privileged-GT teacher/critic path (GT bodies in training records only; assessment remains semantic and may return `grounding_unavailable`). |
 | `EMET_CONFIG` | `emet run agent`, `emet run dynagraph`, `emet run dynamem`, `emet stream`, `emet capture` | Packaged default path for unified nested YAML when `--config` is omitted **and** no connection-profile `config` applies. Explicit `--config` wins; else profile `config` (named `--connection` or active profile); else this env / `configs/emet/default.yaml`. See [emet_config.md](emet_config.md) and [cli.md](cli.md) (`emet connect`). |
 
 ## Rerun
@@ -330,6 +331,12 @@ Add new cross-cutting `EMET_*` variables here or in a topic-specific doc and lin
   for Stretch head images, preserving robot self-occlusion. Default `0` retains
   the existing mapping-oriented robot-body suppression. Collision proxy groups
   remain hidden. Realistic rendering does not itself remove robot map points.
+- `EMET_SCENE_MODEL_DIR`: directory for the content-addressed RoboCasa `.mjb`
+  scene model used by client-side kinematic IK. Default
+  `~/.cache/emet/scene_models`. The server writes by model hash, so repeated
+  launches reuse one file instead of leaking an `mkstemp` file per session.
+  Remote clients must mount the same directory; otherwise the session falls
+  back to the scene XML / robot MJCF and may reject scene-provided IK.
 - `EMET_SIM_SYNCHRONIZED_RGBD`: `1` copies one scene sample under the physics
   lock, then renders the cameras from that private copy while physics continues.
   Default `0` preserves asynchronous rendering. Images retain original sampling

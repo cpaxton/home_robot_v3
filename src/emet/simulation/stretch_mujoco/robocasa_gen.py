@@ -8,6 +8,7 @@
 # license information maybe found below, if so.
 """Modified version of robocasa's kitchen scene generation script."""
 
+import os
 import re
 import tempfile
 from collections import OrderedDict
@@ -187,6 +188,127 @@ def _robosuite_robot_for(robot_name: str) -> str:
     return robot_name
 
 
+def _scene_qpos_by_name(model, data, *, robot_prefix: str = "") -> dict[str, np.ndarray]:
+    """Reset-time qpos for every non-robot joint, keyed by joint name.
+
+    RoboCasa opens cabinet doors/drawers in ``env.reset()``. That state lives in
+    ``data.qpos``; the final exported model is rebuilt from XML, so copying by
+    name is what survives the robot replacement and cleanup.
+    """
+    values: dict[str, np.ndarray] = {}
+    for j in range(model.njnt):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
+        if not name or (robot_prefix and name.startswith(robot_prefix)):
+            continue
+        jtype = model.jnt_type[j]
+        width = 7 if jtype == mujoco.mjtJoint.mjJNT_FREE else 4 if jtype == mujoco.mjtJoint.mjJNT_BALL else 1
+        adr = int(model.jnt_qposadr[j])
+        values[name] = np.asarray(data.qpos[adr : adr + width], dtype=np.float64).copy()
+    return values
+
+
+def _apply_scene_qpos0(model, scene_qpos: dict[str, np.ndarray]) -> int:
+    """Write reset-time scene joint positions into the final model's qpos0."""
+    applied = 0
+    for j in range(model.njnt):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
+        value = scene_qpos.get(name) if name else None
+        if value is None:
+            continue
+        jtype = model.jnt_type[j]
+        width = 7 if jtype == mujoco.mjtJoint.mjJNT_FREE else 4 if jtype == mujoco.mjtJoint.mjJNT_BALL else 1
+        if int(value.size) != width:
+            continue
+        adr = int(model.jnt_qposadr[j])
+        model.qpos0[adr : adr + width] = value
+        applied += 1
+    return applied
+
+
+def _panda_omron_position_servos(xml: str) -> str:
+    """Replace Panda torque motors with position servos for kinematic TAMP.
+
+    RoboCasa's PandaOmron is torque-actuated; the emet kinematic executor sends
+    joint-position targets. Keep the mobile-base velocity actuators and gripper
+    position actuators unchanged, preserve the original actuator order, and
+    carry each motor's torque ``ctrlrange`` over as the position servo's
+    ``forcerange``. This scene is for kinematic TAMP, not dynamic RoboCasa
+    parity.
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml)
+    joint_ranges = {
+        joint.get("name"): joint.get("range")
+        for joint in root.iter("joint")
+        if joint.get("name") and joint.get("range")
+    }
+    actuator = root.find("actuator")
+    if actuator is None:
+        return xml
+
+    def position_servo(original: ET.Element, *, name: str, joint: str, ctrlrange: str) -> ET.Element:
+        attrs = {
+            "name": name,
+            "joint": joint,
+            "kp": "1000",
+            "kv": "50",
+            "ctrllimited": "true",
+            "ctrlrange": ctrlrange,
+        }
+        # A motor's ctrlrange is a torque range; preserve it as force authority.
+        # An explicit forcelimited="false" wins (the torso motor has no force cap).
+        if original.get("forcelimited") == "false":
+            attrs["forcelimited"] = "false"
+        elif original.get("forcerange") is not None:
+            attrs["forcerange"] = original.get("forcerange")
+            attrs["forcelimited"] = original.get("forcelimited") or "true"
+        elif original.tag == "motor" and original.get("ctrlrange"):
+            attrs["forcelimited"] = "true"
+            attrs["forcerange"] = original.get("ctrlrange")
+        elif original.get("forcelimited") is not None:
+            attrs["forcelimited"] = original.get("forcelimited")
+        if original.get("gear") is not None:
+            attrs["gear"] = original.get("gear")
+        return ET.Element("position", attrs)
+
+    replaced = 0
+    torso_replaced = 0
+    for index, elem in enumerate(list(actuator)):
+        name = elem.get("name") or ""
+        if name == "mobilebase0_actuator_torso_height":
+            joint = elem.get("joint") or "mobilebase0_joint_torso_height"
+            new = position_servo(
+                elem,
+                name=name,
+                joint=joint,
+                ctrlrange=joint_ranges.get(joint, "0 0.34"),
+            )
+            actuator.remove(elem)
+            actuator.insert(index, new)
+            torso_replaced += 1
+            continue
+        if not name.startswith("robot0_torq_j"):
+            continue
+        joint = elem.get("joint") or ""
+        suffix = name.removeprefix("robot0_torq_j")
+        new = position_servo(
+            elem,
+            name=f"robot0_joint{suffix}_act",
+            joint=joint,
+            ctrlrange=joint_ranges.get(joint, "-3.14 3.14"),
+        )
+        actuator.remove(elem)
+        actuator.insert(index, new)
+        replaced += 1
+    if replaced or torso_replaced:
+        click.secho(
+            f"Converted {replaced} Panda torque motors and {torso_replaced} torso motor to position servos",
+            fg="green",
+        )
+    return ET.tostring(root, encoding="unicode")
+
+
 def model_generation_wizard(
     task: str = "PickPlaceCounterToCabinet",
     layout: int = None,
@@ -240,6 +362,11 @@ def model_generation_wizard(
     }
     if seed is not None:
         config["seed"] = int(seed)
+    # Benchmark harnesses can pin the task's object group for reproducibility
+    # (e.g. "pear" for PickPlaceCounterToSink); Robocasa defaults to "all".
+    obj_groups = (os.environ.get("EMET_ROBOCASA_OBJ_GROUPS") or "").strip()
+    if obj_groups:
+        config["obj_groups"] = obj_groups
 
     print(colored("Initializing environment...", "yellow"))
 
@@ -262,8 +389,14 @@ def model_generation_wizard(
     )
     print(colored("Spawning environment...\n", "yellow"))
 
-    model = env.sim.model._model
+    env_model = env.sim.model._model
     xml = env.sim.model.get_xml()
+    robot_prefix = ""
+    try:
+        robot_prefix = str(env.robots[0].robot_model.naming_prefix)
+    except (AttributeError, IndexError, TypeError):
+        robot_prefix = ""
+    scene_qpos = _scene_qpos_by_name(env_model, env.sim.data, robot_prefix=robot_prefix)
 
     click.secho(f"\nMaking Object Placements for task [{task}]...\n", fg="yellow")
     object_placements_info = {}
@@ -287,6 +420,14 @@ def model_generation_wizard(
             "pos": object_placements[obj_name][0],
             "quat": object_placements[obj_name][1],
         }
+    # Semantic task metadata, not a GT body key. The task's target object
+    # category is needed to resolve PickPlace<Object>To<Receptacle> without
+    # reading ``obj_main`` or any other placement body.
+    target_cfg = next((cfg for cfg in env.object_cfgs if cfg.get("name") == "obj"), None)
+    if target_cfg is not None:
+        target_category = str((target_cfg.get("info") or {}).get("cat") or "").strip()
+        if target_category:
+            object_placements_info["_emet_object_category"] = target_category
 
     if use_strip_placeholder_robot:
         xml, remove_robot_attrib = custom_cleanups(xml)
@@ -322,6 +463,8 @@ def model_generation_wizard(
     else:
         xml = _cleanup_for_native_robot(xml)
         xml = ensure_mesh_inertia(xml)
+        if robot_key in ("panda_omron", "pandaomron"):
+            xml = _panda_omron_position_servos(xml)
         click.secho(f"\nKeeping robosuite robot '{rs_robot}' in scene.\n", fg="yellow")
 
     # Strip keyframes from the serialized kitchen model when we swapped in a different robot:
@@ -331,8 +474,15 @@ def model_generation_wizard(
         xml = xml_remove_all_tags(xml, "key")
 
     model = mujoco.MjModel.from_xml_string(xml)
+    applied = _apply_scene_qpos0(model, scene_qpos)
+    click.secho(
+        f"Preserved {applied} non-robot joint positions (doors/drawers/objects) in qpos0",
+        fg="green",
+    )
 
-    if use_strip_placeholder_robot and hasattr(env, "init_robot_base_pos"):
+    if (use_strip_placeholder_robot or robot_key in ("panda_omron", "pandaomron")) and hasattr(
+        env, "init_robot_base_pos"
+    ):
         pos = np.asarray(env.init_robot_base_pos, dtype=float).reshape(-1)
         yaw = 0.0
         if hasattr(env, "init_robot_base_ori"):
