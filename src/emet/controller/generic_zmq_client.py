@@ -906,6 +906,19 @@ class GenericZmqClient(ZmqStreamPauseMixin, AbstractRobotClient):
                 return True
         return False
 
+    def get_stationary_floor_view(self):
+        """Return a separately calibrated mounted-camera capture, with its own pose."""
+        with self._obs_lock:
+            packet = (self._obs or {}).get("stationary_floor_view")
+            if not isinstance(packet, dict):
+                return None
+            packet = dict(packet)
+        stamp = packet.get("image_sim_time")
+        if not isinstance(stamp, (int, float)) or not np.isfinite(stamp):
+            return None
+        observation = get_observation_from_zmq_dict(packet)
+        return (packet["camera"], stamp, observation) if observation is not None else None
+
     def get_observation(self, max_iter: int = 5) -> Observations | None:
         """Get the latest observation from the server."""
         obs = self._decoded_observation_snapshot()

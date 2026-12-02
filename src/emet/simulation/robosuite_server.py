@@ -131,6 +131,9 @@ _PRIMARY_RW, _PRIMARY_RH = 640, 480
 _SERVO_RW, _SERVO_RH = 320, 240
 
 
+_PANDA_FLOOR_CAMERAS = ("robot0_agentview_left", "robot0_agentview_right", "robot0_eye_in_hand")
+
+
 class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
     """ZMQ server backed by a robosuite environment.
 
@@ -1105,6 +1108,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             caps["turn_in_place"] = True
         if getattr(self, "_observed_only", False):
             caps["observed_only"] = True
+            if robot_name == "panda_omron":
+                caps["stationary_floor_views"] = list(_PANDA_FLOOR_CAMERAS)
             session["environment"] = {"kind": env.get("kind", "unknown")}
             for capability in (
                 "teleport_base", "sim_set_body_pose", "sim_set_joint_qpos",
@@ -1629,7 +1634,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             raise ValueError("observed-only operation requires robot-mounted cameras")
         model = self._mjmodel
         base = model.body(self._spec.base_link_name).id
-        for name in self._spec.camera_names:
+        cameras = list(self._spec.camera_names)
+        if getattr(self._spec, "name", None) == "panda_omron":
+            cameras.extend(_PANDA_FLOOR_CAMERAS)
+        for name in dict.fromkeys(cameras):
             camera = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
             body = int(model.cam_bodyid[camera]) if camera >= 0 else 0
             while body and body != base:
@@ -2850,6 +2858,27 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         # Extra cameras use the shared EGL renderer; after --steps the sim thread may have stopped
         # and the GL context can be invalid — skip optional views to avoid eglMakeCurrent failures.
         allow_extra_cams = bool(getattr(self, "_running", True))
+        if (
+            allow_extra_cams and getattr(self, "_observed_only", False)
+            and self._spec.name == "panda_omron"
+        ):
+            index = getattr(self, "_floor_camera_index", 0)
+            name = _PANDA_FLOOR_CAMERAS[index]
+            self._floor_camera_index = (index + 1) % len(_PANDA_FLOOR_CAMERAS)
+            try:
+                rgb_floor, depth_floor, k_floor = self._primary_rgb_and_depth(name)
+                capture = self._camera_render_states[name]
+                pose = self.get_base_pose(data=capture)
+                message["stationary_floor_view"] = {
+                    "camera": name, "image_sim_time": float(capture.time),
+                    "rgb": compression.to_jpg(rgb_floor),
+                    "depth": compression.to_jp2((depth_floor * 1000).astype(np.uint16)),
+                    "camera_K": k_floor, "camera_pose": self._camera_pose_world(name, data=capture),
+                    "gps": pose[:2], "compass": pose[2:],
+                    "joint": self.get_joint_state(data=capture)[0], "is_simulation": True,
+                }
+            except Exception as exc:
+                logger.debug(f"Stationary floor camera {name!r} failed: {exc}")
         right_name = self._stereo_right_camera_name()
         if right_name is not None and allow_extra_cams:
             try:

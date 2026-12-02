@@ -589,8 +589,10 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         clr = format_base_clearance_hint(agent)
         if clr:
             parts.append(clr)
+        if isinstance(outcome, str) and outcome.startswith("rejected_swept_footprint:"):
+            parts.append("The planner rejected this sweep before dispatching it.")
         if outcome == "insufficient_floor_coverage":
-            parts.append("The target is localized. The unvalidated approach pose is for planning only. Use a safe scan or exploration to observe more floor before retrying.")
+            parts.append("The target is localized. The unvalidated approach pose is for planning only. Use observe_floor with target_blocker=true before retrying.")
         if outcome in {
             "user_cancelled",
             "aborted_waypoint_timeout",
