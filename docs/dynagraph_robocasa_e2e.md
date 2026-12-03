@@ -200,3 +200,28 @@ Navigation uses **world-frame** planning (`navigation_origin_xyt` from ZMQ sessi
 - [Dynagraph](dynagraph.md) — CLI, explore loop, export layout
 - [GraphEQA](graph_eqa.md) — graph memory and EQA semantics
 - [Testing backends](plans/TESTING_BACKENDS.md) — unit/smoke tests for memory backends
+
+## Panda Omron spawn qualification
+
+EMET's Panda Omron readiness runs use a corrected reset with the native Panda
+home posture applied before selecting a base pose. The reset also simulates two seconds
+of idle physics on candidate starts to reject contact from settling fixtures.
+Report these runs as
+**EMET Panda Omron RoboCasa** and record the source revision, task, layout,
+style, and seed. The base pose can differ from earlier EMET runs of the same
+RoboCasa case because the clearance search sees the initialized arm.
+
+Run the simulation preflight with RoboCasa assets installed.
+
+```bash
+uv run python -m pytest -q src/test/simulation/test_robocasa_planar_spawn_hint.py -k panda_robocasa_spawn
+```
+
+The preflight runs the normal simulator reset for sink layouts 1–3 and
+cabinet layout 1, all at style 1 and seed 0. It checks the full robot for
+self or scene penetration over 1 mm before the first command and
+during two seconds of idle simulation. Collision geometry is available only
+to the test. This preflight measures reset validity. Score mobile
+manipulation separately with native task predicates after the
+observation-only agent run and report blind-floor recovery outcomes on
+those same episodes.

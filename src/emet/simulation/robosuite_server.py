@@ -530,6 +530,13 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         self._planar_autoplace_snap_qpos0 = False
         self._planar_autoplace_world_xyt = None
         with self._mj_lock:
+            # The embedded Panda merge preserves fixture and object poses, but
+            # its compiled arm defaults are zero and intersect the gripper.
+            # Check base clearance with the same arm pose used at episode start.
+            if self._uses_robocasa_panda_home():
+                arm = self._spec.arm_chains["right"]
+                for name, position in zip(arm.joint_names, arm.home_arm_q, strict=True):
+                    self._mjdata.joint(name).qpos[0] = position
             mujoco.mj_forward(self._mjmodel, self._mjdata)
             self._molmospaces_autoplace_free_base_after_load()
             self._molmospaces_planar_autoplace_after_load()
@@ -538,6 +545,9 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         self._reassign_robot_geoms_to_dedicated_group()
         self._planar_base_actuator_ids_cache = None
         self._configure_mj_substeps_per_tick()
+
+    def _uses_robocasa_panda_home(self) -> bool:
+        return self._spec.name == "panda_omron" and (self._environment_descriptor or {}).get("kind") == "robocasa"
 
     def _configure_mj_substeps_per_tick(self) -> None:
         """Run several ``mj_step`` calls per server tick so wall-clock pacing matches ``opt.timestep``.
@@ -717,6 +727,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         elif spawn_hint.size < 3:
             cur = self.get_base_xyt()
             spawn_hint = np.array([float(spawn_hint[0]), float(spawn_hint[1]), float(cur[2])], dtype=np.float64)
+        validate_panda_spawn = self._uses_robocasa_panda_home()
         try:
             placed = scene_base_spawn.find_planar_base_xyt(
                 self._mjmodel,
@@ -732,12 +743,17 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 clip_guard_body_names=guard_names,
                 clip_guard_pad_m=guard_pad,
                 robocasa_first_clearance_m=self._spec.planar_spawn_robocasa_first_clearance_m,
+                candidate_is_valid=self._panda_spawn_is_clear_at_idle if validate_panda_spawn else None,
                 spawn_hint_xyt=spawn_hint,
             )
         except Exception as e:
+            if validate_panda_spawn:
+                raise
             logger.warning(f"Robocasa planar autoplace skipped ({e!r}).")
             return
         if placed is None:
+            if validate_panda_spawn:
+                raise RuntimeError("RoboCasa Panda Omron reset could not find a collision-free idle spawn")
             logger.info("Robocasa planar autoplace: no safer (x,y,yaw) found; keeping MJCF default base pose.")
             return
         wx, wy, wt = placed
@@ -763,6 +779,24 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 logger.warning(f"Robocasa planar spawn debug contact report failed: {e!r}")
         # See MolmoSpaces planar autoplace: do not snap slide/hinge qpos into qpos0.
         self._planar_autoplace_snap_qpos0 = True
+
+    def _panda_spawn_is_clear_at_idle(self, model: mujoco.MjModel, candidate: mujoco.MjData) -> bool:
+        """Reject starts where settling furniture or the robot creates contact."""
+        from emet.motion.mujoco_collision import MujocoSceneCollisionChecker
+
+        probe = mujoco.MjData(model)
+        mujoco.mj_copyData(probe, model, candidate)
+        hold = np.zeros(len(self._spec.actuator_names), dtype=np.float64)
+        self._mujoco_stationary.sync_ctrl_and_spec_hold(model, probe, self._spec, hold)
+        checker = MujocoSceneCollisionChecker(model, robot_body=self._spec.base_link_name)
+        if checker.configuration_collides(model, probe):
+            return False
+        for _ in range(round(2.0 / model.opt.timestep) + 8):
+            self._mujoco_stationary.write_ctrl_with_spec_hold(model, probe, self._spec, hold)
+            mujoco.mj_step(model, probe)
+            if checker.configuration_collides(model, probe):
+                return False
+        return True
 
     def _robocasa_freejoint_autoplace_after_load(self) -> None:
         """Reposition freejoint base away from Robocasa clutter (Galaxea R1 / RB-Y1, etc.)."""
@@ -3178,7 +3212,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         "mj_resetDataKeyframe would reset iTHOR articulated props).",
                         self._spec.name,
                     )
-                else:
+                elif not self._uses_robocasa_panda_home():
                     home_applied = apply_home_keyframe_preserving_base(
                         self._mjmodel,
                         self._mjdata,

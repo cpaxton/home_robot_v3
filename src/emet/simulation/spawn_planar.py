@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from typing import Any
 
 import mujoco
@@ -200,6 +201,7 @@ def find_planar_base_xyt(
     clip_guard_body_names: tuple[str, ...] = (),
     clip_guard_pad_m: float = 0.18,
     robocasa_first_clearance_m: float | None = None,
+    candidate_is_valid: Callable[[mujoco.MjModel, mujoco.MjData], bool] | None = None,
 ) -> tuple[float, float, float] | None:
     """Search collision-free world `(x, y, yaw)` for planar slide+yaw bases (Robocasa + Maurice-style MJCF).
 
@@ -221,6 +223,9 @@ def find_planar_base_xyt(
     :func:`worst_robot_nonfloor_contact_dist` does not see arm–counter penetration.
     ``robocasa_first_clearance_m`` (Robocasa profile) raises the first contact-clearance
     threshold before the ladder relaxes (helps mobile manipulators with visual-only arms).
+
+    ``candidate_is_valid`` optionally validates a candidate after the geometric
+    checks. The callback must leave the candidate state unchanged.
 
     Returns world ``(x, y, yaw)`` matching :func:`get_base_xyt`-style conventions, or ``None``.
     """
@@ -443,6 +448,8 @@ def find_planar_base_xyt(
                                     break
                             if skip_pose:
                                 continue
+                    if candidate_is_valid is not None and not candidate_is_valid(model, data):
+                        continue
                     spawn_dbg(f"planar_find: OK pass={tag!r} xy=({x:.3f},{y:.3f}) yaw={yaw:.3f} worst={worst:.5f}")
                     mujoco.mj_copyData(live_data, model, data)
                     return (float(x), float(y), float(yaw))
