@@ -683,7 +683,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
     # -- navigation ----------------------------------------------------------
     tools.append(_bind("go_home", func=lambda: _exec("go_home", ""), executor_commands=_simple_exec_mapping("go_home")))
 
-    def observe_floor(pan_rad=None, tilt_rad=-1.0, target_blocker=False):
+    def observe_floor(pan_rad=None, tilt_rad=-1.0, target_blocker=False, recover=False):
         """Inspect downward RGB-D and recheck the rejected footprint, restoring the prior task view."""
         from emet.agent.tool_outcome import ToolOutcome
         from emet.controller.dynamem.look import inspect_floor as capture_floor
@@ -691,6 +691,10 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         agent = _agent_from_context(context)
         if agent is None:
             return ToolOutcome(False, status="unavailable", note="Robot not connected.")
+        if recover:
+            from emet.controller.dynamem.blind_spawn import recover_blind_spawn
+
+            return ToolOutcome.from_eqa_dict("observe_floor", recover_blind_spawn(agent))
         return ToolOutcome.from_eqa_dict(
             "observe_floor", capture_floor(agent, pan_rad=pan_rad, tilt_rad=tilt_rad, target_blocker=target_blocker)
         )

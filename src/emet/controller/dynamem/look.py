@@ -89,7 +89,7 @@ def floor_head_bounds(robot):
     return pan, tilt
 
 
-def _observe_mounted_floor(agent, capture, max_observations):
+def _observe_mounted_floor(agent, capture, max_observations, *, camera_name=None, checked_pose=None):
     from emet.memory.graph_eqa.agentic.views import CapturedView, target_in_view
 
     if type(max_observations) is not int or not 1 <= max_observations <= 2:
@@ -98,6 +98,8 @@ def _observe_mounted_floor(agent, capture, max_observations):
     pose = plan.get("footprint", {}).get("checked_pose")
     if pose is None:
         pose = plan.get("approach_sampling", {}).get("unvalidated_approach_xyt")
+    if checked_pose is not None:
+        pose = checked_pose
     before = _rejected_footprint_status(agent, pose)
     if before is None:
         return {"ok": False, "status": "missing_rejected_footprint"}
@@ -114,6 +116,8 @@ def _observe_mounted_floor(agent, capture, max_observations):
                 time.sleep(0.05)
                 continue
             camera, stamp, obs = frame
+            if camera_name is not None and camera != camera_name:
+                continue
             if obs.depth is None or obs.camera_K is None or obs.camera_pose is None:
                 continue
             current = _relative_motion_start(agent)

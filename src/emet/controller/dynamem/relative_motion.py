@@ -49,6 +49,16 @@ def motion_capabilities(agent):
     return caps if isinstance(caps, dict) else {}
 
 
+def relative_goal(start, tool, value):
+    goal = np.asarray(start, dtype=float).copy()
+    if tool == "move_forward":
+        goal[:2] += value * np.array([np.cos(goal[2]), np.sin(goal[2])])
+    else:
+        goal[2] += np.deg2rad(value)
+    goal[2] = np.arctan2(np.sin(goal[2]), np.cos(goal[2]))
+    return goal
+
+
 def execute_relative_motion(agent, tool, value):
     """Never execute unchecked motion or manufacture a target object."""
     if tool not in {"move_forward", "rotate_base"}:
@@ -76,12 +86,7 @@ def execute_relative_motion(agent, tool, value):
         start = np.asarray(agent._current_planning_xyt(), dtype=float)
         if start.shape != (3,) or not np.isfinite(start).all():
             return response(tool, code="motion_measurement_unavailable")
-        goal = start.copy()
-        if tool == "move_forward":
-            goal[:2] += value * np.array([np.cos(start[2]), np.sin(start[2])])
-        else:
-            goal[2] += np.deg2rad(value)
-        goal[2] = np.arctan2(np.sin(goal[2]), np.cos(goal[2]))
+        goal = relative_goal(start, tool, value)
         agent.planner.reset()
         _, rejection, _ = agent._filter_unsafe_nav_traj([goal], start_xyt=start, explore_goal=False)
         if rejection:
