@@ -29,6 +29,7 @@ PANDA_OMRON_BASE_ACTUATORS = (
     "mobilebase0_actuator_mobile_yaw",
 )
 PANDA_OMRON_ARM_JOINTS = tuple(f"robot0_joint{i}" for i in range(1, 8))
+PANDA_OMRON_RECOVERY_TUCK_Q = (0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.0)
 PANDA_OMRON_ARM_ACTUATORS = tuple(f"robot0_joint{i}_act" for i in range(1, 8))
 PANDA_OMRON_JOINT_NAMES = [
     *PANDA_OMRON_BASE_JOINTS,

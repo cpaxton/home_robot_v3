@@ -18,6 +18,25 @@ _ACTIONS = (
 )
 
 
+def measured_arm_is_tucked(robot):
+    """Return the measured Panda tuck feature, or None when unavailable."""
+    spec = getattr(robot, "_spec", None)
+    read_joints = getattr(robot, "get_joint_positions", None)
+    if getattr(spec, "name", None) != "panda_omron" or not callable(read_joints):
+        return None
+    from emet.robots.panda_omron import PANDA_OMRON_ARM_JOINTS, PANDA_OMRON_RECOVERY_TUCK_Q
+
+    try:
+        joints = np.asarray(read_joints(timeout=0.5), dtype=float)
+        names = list(spec.joint_names)
+        arm = joints[[names.index(name) for name in PANDA_OMRON_ARM_JOINTS]]
+    except (ValueError, IndexError, TypeError, OSError, RuntimeError):
+        return None
+    if not np.isfinite(arm).all():
+        return None
+    return bool(np.max(abs(arm - PANDA_OMRON_RECOVERY_TUCK_Q)) <= 0.05)
+
+
 def _base_candidates(agent, start, *, allow_unobserved=False):
     candidates = []
     caps = motion_capabilities(agent)
@@ -52,7 +71,10 @@ def recover_blind_spawn(agent):
     if before is None:
         return {"ok": False, "status": "missing_rejected_footprint"}
     if before["reason"] in {"occupied_footprint", "obstacle"}:
-        return {"ok": False, "status": "checked_pose_still_occupied", "footprint": before}
+        return {
+            "ok": False, "status": "checked_pose_still_occupied", "footprint": before,
+            "arm_is_tucked": measured_arm_is_tucked(agent.robot),
+        }
 
     mounted = look._mounted_floor_capture(agent.robot)
     if mounted is not None:
@@ -96,6 +118,7 @@ def recover_blind_spawn(agent):
             return {
                 "ok": status == "ok", "status": status,
                 "views": views, "base_candidates": candidates, "motion": motion,
+                "arm_is_tucked": measured_arm_is_tucked(agent.robot),
                 "replan_required": True, "allowed_unobserved_floor": using_unobserved,
             }
         if len(views) >= 2 or not remaining:
@@ -114,4 +137,5 @@ def recover_blind_spawn(agent):
     return {
         "ok": False, "status": "no_validated_recovery_move", "views": views,
         "base_candidates": candidates, "footprint": look._rejected_footprint_status(agent, pose),
+        "arm_is_tucked": measured_arm_is_tucked(agent.robot),
     }
