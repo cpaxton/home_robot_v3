@@ -18,13 +18,16 @@ _ACTIONS = (
 )
 
 
-def _base_candidates(agent, start):
+def _base_candidates(agent, start, *, allow_unobserved=False):
     candidates = []
     caps = motion_capabilities(agent)
     agent.planner.reset()
     for tool, value in _ACTIONS:
         goal = relative_goal(start, tool, value)
-        _, rejection, _ = agent._filter_unsafe_nav_traj([goal], start_xyt=start, explore_goal=False)
+        _, rejection, _ = agent._filter_unsafe_nav_traj(
+            [goal], start_xyt=start, explore_goal=False,
+            **({"allow_unobserved": True} if allow_unobserved else {}),
+        )
         detail = getattr(agent, "_last_nav_sweep_failure", {}) or {}
         count = max(1, detail.get("footprint_cells") or 0)
         supported = tool != "rotate_base" or not caps.get("observed_only") or caps.get("turn_in_place")
@@ -68,9 +71,17 @@ def recover_blind_spawn(agent):
             return {"ok": False, "status": "motion_measurement_unavailable", "views": views}
         candidates = _base_candidates(agent, start)
         first = next((c for c in candidates if c["eligible"]), None)
+        using_unobserved = False
+        if first is None and (len(views) >= 2 or not remaining):
+            candidates = _base_candidates(agent, start, allow_unobserved=True)
+            first = next((c for c in candidates if c["eligible"]), None)
+            using_unobserved = first is not None
         if first is not None:
             agent._last_nav_plan = plan
-            motion = execute_relative_motion(agent, first["action"], first["value"])
+            motion = execute_relative_motion(
+                agent, first["action"], first["value"],
+                **({"allow_unobserved": True} if using_unobserved else {}),
+            )
             status = motion.get("code")
             if status == "ok":
                 sequence = getattr(agent.robot, "_seq_id", None)
@@ -85,7 +96,7 @@ def recover_blind_spawn(agent):
             return {
                 "ok": status == "ok", "status": status,
                 "views": views, "base_candidates": candidates, "motion": motion,
-                "replan_required": True,
+                "replan_required": True, "allowed_unobserved_floor": using_unobserved,
             }
         if len(views) >= 2 or not remaining:
             break

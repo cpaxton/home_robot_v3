@@ -67,7 +67,9 @@ def compress_drive_waypoints(start, waypoints, *, max_translation_m=0.2):
     return [pose.tolist() for pose in result[1:]]
 
 
-def validate_navigation_sweep(space, start, waypoints, *, linear_step_m=0.025, angular_step_rad=0.05):
+def validate_navigation_sweep(
+    space, start, waypoints, *, linear_step_m=0.025, angular_step_rad=0.05, allow_unobserved=False
+):
     """Check translation and the shortest yaw sweep, including the measured start.
 
     Check every sampled yaw at each sampled XY: controllers may overlap turning
@@ -79,8 +81,17 @@ def validate_navigation_sweep(space, start, waypoints, *, linear_step_m=0.025, a
     previous = np.asarray(start, dtype=float)
     if previous.shape != (3,) or not np.isfinite(previous).all():
         return False, "invalid_navigation_pose"
-    if not space.is_valid(previous):
-        return False, getattr(space, "last_validity", {}).get("reason", "invalid_footprint")
+    def reject(pose):
+        if space.is_valid(pose):
+            return None
+        reason = getattr(space, "last_validity", {}).get("reason", "invalid_footprint")
+        if allow_unobserved and reason == "unobserved_footprint":
+            return None
+        return reason
+
+    reason = reject(previous)
+    if reason:
+        return False, reason
     for raw in waypoints:
         target = np.asarray(raw, dtype=float)
         if previous.shape != (3,) or target.shape != (3,) or not np.isfinite([previous, target]).all():
@@ -91,8 +102,9 @@ def validate_navigation_sweep(space, start, waypoints, *, linear_step_m=0.025, a
         for fraction in np.linspace(0, 1, n_xy + 1):
             xy = previous[:2] + fraction * (target[:2] - previous[:2])
             for yaw in np.linspace(previous[2], previous[2] + yaw_delta, n_yaw + 1):
-                if not space.is_valid(np.array([*xy, yaw])):
-                    return False, getattr(space, "last_validity", {}).get("reason", "invalid_footprint")
+                reason = reject(np.array([*xy, yaw]))
+                if reason:
+                    return False, reason
         previous = target
     return True, None
 

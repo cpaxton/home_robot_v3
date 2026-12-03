@@ -61,6 +61,7 @@ def _filter_unsafe_nav_traj(
     *,
     start_xyt: np.ndarray | list[float] | None = None,
     explore_goal: bool = False,
+    allow_unobserved: bool = False,
 ) -> tuple[list, str | None, float | None]:
     """Drop low-clearance / unexplored waypoints before confirm/exec.
 
@@ -76,6 +77,8 @@ def _filter_unsafe_nav_traj(
     self._last_nav_sweep_failure = {}
     if not traj:
         return [], "no_plan", None
+    if allow_unobserved and len(traj) != 1:
+        return [], "unobserved_recovery_requires_single_move", None
     if getattr(getattr(self, "space", None), "obstacle_map_mode", None) == "physical":
         from emet.motion.navigation_sweep import validate_navigation_sweep
 
@@ -84,10 +87,14 @@ def _filter_unsafe_nav_traj(
             poses = poses[:-2]
         if start_xyt is None:
             return [], "missing_measured_start", None
-        valid, reason = validate_navigation_sweep(self.space, start_xyt, poses)
+        valid, reason = validate_navigation_sweep(
+            self.space, start_xyt, poses, allow_unobserved=allow_unobserved,
+        )
         if not valid:
             self._last_nav_sweep_failure = dict(getattr(self.space, "last_validity", {}) or {})
             return [], sweep_rejection_status(reason), None
+    elif allow_unobserved:
+        return [], "validated_motion_unavailable", None
     planner = getattr(self, "planner", None)
     if planner is None:
         return list(traj), None, None
@@ -129,12 +136,16 @@ def _filter_unsafe_nav_traj(
         # Frontier-explore goals are at the unexplored edge by definition; only the
         # final goal is exempt. Interior waypoints must remain explored cells.
         is_goal = explore_goal and i == n_body - 1
-        if not is_start and not is_goal and not planner.is_explored_xy(xy):
+        unknown_goal = allow_unobserved and not planner.is_explored_xy(xy)
+        if not allow_unobserved and not is_start and not is_goal and not planner.is_explored_xy(xy):
             reject = "rejected_unexplored"
             break
         c = float(planner.clearance_at_xy(xy))
-        clearances.append(c)
-        if not is_start and min_c > 0 and c < min_c:
+        if not unknown_goal:
+            clearances.append(c)
+        # The 2D clearance field uses zero for unknown. In recovery the swept
+        # footprint above still checks those cells for occupied space and hazards.
+        if not unknown_goal and not is_start and min_c > 0 and c < min_c:
             reject = "rejected_low_clearance"
             break
         # Mid-segment samples: reject chords that scrape low-clearance cells
@@ -288,7 +299,7 @@ def _record_arrival_coverage(self, before):
         )
 
 
-def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False):
+def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False, allow_unobserved=False):
     """Use server-owned arrival; recheck physical segments from measured poses."""
     physical = getattr(getattr(self, "space", None), "obstacle_map_mode", None) == "physical"
     segments = [[waypoint] for waypoint in waypoints] if physical else [waypoints]
@@ -296,7 +307,8 @@ def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False
         if physical:
             self.planner.reset()
             _, reason, _ = self._filter_unsafe_nav_traj(
-                segment, start_xyt=self._current_planning_xyt(), explore_goal=explore_goal
+                segment, start_xyt=self._current_planning_xyt(), explore_goal=explore_goal,
+                **({"allow_unobserved": True} if allow_unobserved else {}),
             )
             if reason:
                 self._record_nav_plan_fields(

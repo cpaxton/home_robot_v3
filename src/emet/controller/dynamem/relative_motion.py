@@ -59,7 +59,7 @@ def relative_goal(start, tool, value):
     return goal
 
 
-def execute_relative_motion(agent, tool, value):
+def execute_relative_motion(agent, tool, value, *, allow_unobserved=False):
     """Never execute unchecked motion or manufacture a target object."""
     if tool not in {"move_forward", "rotate_base"}:
         return response(tool, code="unsupported_motion")
@@ -75,6 +75,12 @@ def execute_relative_motion(agent, tool, value):
         )
     if not supports_relative_motion(agent):
         return response(tool, code="validated_motion_unavailable")
+    if allow_unobserved and not (
+        (tool == "move_forward" and 0 < value <= 0.10)
+        or (tool == "rotate_base" and 0 < abs(value) <= 15)
+    ):
+        return response(tool, code="motion_request_out_of_bounds")
+    sweep_options = {"allow_unobserved": True} if allow_unobserved else {}
     caps = motion_capabilities(agent)
     if tool == "rotate_base" and caps.get("observed_only") and not caps.get("turn_in_place"):
         return response(tool, code="validated_motion_unavailable")
@@ -88,7 +94,7 @@ def execute_relative_motion(agent, tool, value):
             return response(tool, code="motion_measurement_unavailable")
         goal = relative_goal(start, tool, value)
         agent.planner.reset()
-        _, rejection, _ = agent._filter_unsafe_nav_traj([goal], start_xyt=start, explore_goal=False)
+        _, rejection, _ = agent._filter_unsafe_nav_traj([goal], start_xyt=start, explore_goal=False, **sweep_options)
         if rejection:
             footprint = deepcopy(getattr(agent, "_last_nav_sweep_failure", {}) or {})
             agent._last_nav_plan.update(outcome=rejection, footprint=footprint)
@@ -113,7 +119,7 @@ def execute_relative_motion(agent, tool, value):
             terminal = getattr(agent.robot, "_command_receipt", None) or {}
             reason = terminal.get("reason")
         else:
-            ok, reason = agent._execute_validated_waypoints([goal], agent._find_phase_nav_timeout())
+            ok, reason = agent._execute_validated_waypoints([goal], agent._find_phase_nav_timeout(), **sweep_options)
         end = np.asarray(agent._current_planning_xyt(), dtype=float)
         measured, arrived = relative_motion_progress(
             start,
