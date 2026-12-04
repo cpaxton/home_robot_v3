@@ -53,6 +53,31 @@ def test_pandaomron_teacher_action_shape_and_bounds():
 
 
 @pytest.mark.sim
+def test_pregrasp_suite_replays_top_down_waypoints_at_low_torso_height():
+    from scipy.spatial.transform import Rotation
+
+    from emet.rl.manipulation.wbc_dagger import WbcSubtask, WbcTaskSuiteEnv, subtasks_from_contract
+
+    task = WbcSubtask("pregrasp", True, False, True, 0.15, 5.0,
+                      torso_range=(0.0, 0.12), arm_goal_mode="pregrasp")
+    suite = WbcTaskSuiteEnv((task,), robot="pandaomron")
+    try:
+        assert subtasks_from_contract(suite.contract()) == (task,)
+        backend = suite.envs[task.name].backend
+        observation = backend.reset(seed=137)
+        arm = observation.arm("right")
+        rotation = Rotation.from_quat(arm.ee_target[3:]).as_matrix()
+        assert rotation[2, 2] < -0.8
+        assert 0.0 <= observation.torso.position[0] <= 0.12
+        assert observation.base_target is None
+        assert not np.allclose(arm.ee_pose, arm.ee_target)
+        assert not backend._posture_blocked()
+        assert backend.reset(seed=137).arm("right").ee_target == arm.ee_target
+    finally:
+        suite.close()
+
+
+@pytest.mark.sim
 def test_pandaomron_reports_measured_contact_state():
     backend = PandaOmronWbcBackend(seed=0, base_goal_probability=0.0)
     observation = backend.reset(seed=0)

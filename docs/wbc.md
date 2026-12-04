@@ -328,6 +328,14 @@ uv run python -m emet.rl.manipulation.wbc_dagger \
   --iterations 4 --bc-epochs 300 --selection balanced
 ```
 
+For Panda pregrasp tracking, use `--contact-curriculum --subtasks
+pregrasp,arm,wide_arm,carry_easy,turn_in_place`. The pregrasp subtask samples
+top-down wrist targets with the torso between 0 and 12 cm, and starts at
+different points along collision-checked approaches. The other subtasks retain
+reach, loaded-arm, and turn coverage during fine-tuning. Run
+`scripts/eval_wbc_hard_cases.py` on a separate test split with measured torso
+heights, then compare the candidate on the same RoboCasa episodes.
+
 ### 4.6 Validate the data
 
 - `attempt.reached is False` for every accepted case.

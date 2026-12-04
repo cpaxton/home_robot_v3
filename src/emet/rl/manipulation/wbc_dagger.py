@@ -57,6 +57,7 @@ class WbcSubtask:
     payload_mass_range: tuple[float, float] = (0.0, 0.0)
     gripper_close: bool = False
     torso_range: tuple[float, float] | None = None
+    arm_goal_mode: str = "joint"
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -69,6 +70,10 @@ class WbcSubtask:
             raise ValueError(f"{self.name} horizon must be positive")
         if self.base_goal_mode not in {"forward", "any", "turn_in_place"}:
             raise ValueError(f"{self.name} has invalid base_goal_mode")
+        if self.arm_goal_mode not in {"joint", "pregrasp"}:
+            raise ValueError(f"{self.name} has invalid arm_goal_mode")
+        if self.arm_goal_mode == "pregrasp" and (self.base_goal or not self.arm_goal or not self.hold_base):
+            raise ValueError(f"{self.name} pregrasp requires an arm goal and a held base")
         if not np.isfinite(self.weight) or self.weight <= 0:
             raise ValueError(f"{self.name} weight must be positive")
         if self.active_arms is not None:
@@ -267,6 +272,7 @@ def subtasks_from_contract(contract: dict[str, Any]) -> tuple[WbcSubtask, ...]:
                 payload_mass_range=tuple(float(v) for v in raw.get("payload_mass_range", (0.0, 0.0))),
                 gripper_close=bool(raw.get("gripper_close", False)),
                 torso_range=None if raw.get("torso_range") is None else tuple(float(v) for v in raw["torso_range"]),
+                arm_goal_mode=str(raw.get("arm_goal_mode", "joint")),
             )
         except KeyError as exc:
             raise ValueError(f"checkpoint contract subtask is missing {exc.args[0]!r}") from exc
@@ -310,6 +316,8 @@ class WbcTaskSuiteEnv(gym.Env):
                 raise ValueError(f"payload and gripper perturbations are unsupported for {robot}")
             if task.torso_range is not None and robot != "pandaomron":
                 raise ValueError(f"torso perturbations are unsupported for {robot}")
+            if task.arm_goal_mode != "joint" and robot != "pandaomron":
+                raise ValueError(f"arm_goal_mode={task.arm_goal_mode} is unsupported for {robot}")
         self.robot = robot
         self.control_dt = float(control_dt)
         self.success_hold_s = float(success_hold_s)
@@ -334,6 +342,8 @@ class WbcTaskSuiteEnv(gym.Env):
                 kwargs["active_arms"] = task.active_arms
             if task.torso_range is not None and robot == "pandaomron":
                 kwargs["torso_range"] = task.torso_range
+            if task.arm_goal_mode != "joint":
+                kwargs["arm_goal_mode"] = task.arm_goal_mode
             backend = make_wbc_backend(robot, sim="mujoco", **kwargs)
             self.envs[task.name] = WbcGymEnv(
                 backend,
@@ -829,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--noise-std", type=float, default=0.05)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--subtasks", default=None, help="comma-separated suite; PandaOmron also supports turn_in_place")
+    parser.add_argument("--subtasks", default=None, help="comma-separated suite; PandaOmron also supports turn_in_place and pregrasp")
     parser.add_argument("--hard-cases", type=Path, help="JSON hard cases exported from manipulation failures")
     parser.add_argument("--hard-case-probability", type=float, default=0.0)
     args = parser.parse_args(argv)
@@ -839,8 +849,12 @@ def main(argv: list[str] | None = None) -> int:
     requested = (
         list(tasks) if args.subtasks is None else [name.strip() for name in args.subtasks.split(",") if name.strip()]
     )
-    if "turn_in_place" in requested and get_wbc_robot(args.robot).name == "pandaomron":
+    if get_wbc_robot(args.robot).name == "pandaomron":
         tasks["turn_in_place"] = WbcSubtask("turn_in_place", False, True, False, 0.0, 8.0, "turn_in_place", 0.2)
+        tasks["pregrasp"] = WbcSubtask(
+            "pregrasp", True, False, True, 0.15, 5.0, weight=0.65,
+            torso_range=(0.0, 0.12), arm_goal_mode="pregrasp",
+        )
     unknown = set(requested) - set(tasks)
     if unknown:
         parser.error(f"unknown subtasks: {sorted(unknown)}")

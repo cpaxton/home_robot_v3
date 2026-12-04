@@ -93,6 +93,7 @@ class PandaOmronWbcBackend:
         base_goal_probability: float = 0.5,
         base_goal_mode: str = "forward",
         torso_range: tuple[float, float] | None = None,
+        arm_goal_mode: str = "joint",
     ) -> None:
         self.profile = profile or pandaomron_sim_profile()
         if self.profile.meta("robot") != "pandaomron":
@@ -115,10 +116,15 @@ class PandaOmronWbcBackend:
             raise ValueError("goal probabilities must be in [0, 1]")
         if base_goal_mode not in {"forward", "any", "turn_in_place"}:
             raise ValueError("base_goal_mode must be forward, any, or turn_in_place")
+        if arm_goal_mode not in {"joint", "pregrasp"}:
+            raise ValueError("arm_goal_mode must be joint or pregrasp")
+        if arm_goal_mode == "pregrasp" and (base_goal_probability or arm_goal_probability != 1.0):
+            raise ValueError("pregrasp requires a stationary base and an arm goal")
 
         self.control_dt = float(control_dt)
         self.target_range = float(target_range)
         self.arm_goal_probability = float(arm_goal_probability)
+        self.arm_goal_mode = arm_goal_mode
         self.base_goal_probability = float(base_goal_probability)
         self.base_goal_mode = base_goal_mode
         self.torso_range = None if torso_range is None else (float(torso_range[0]), float(torso_range[1]))
@@ -224,7 +230,11 @@ class PandaOmronWbcBackend:
         self._target_ee = None
         self._target_ee_local = None
         if self.rng.random() < self.arm_goal_probability:
-            self._target_q, target_ee = self._sample_arm_target(self._target_base)
+            if self.arm_goal_mode == "pregrasp":
+                self._target_q, target_ee = self._sample_pregrasp_target()
+                self._joint_command = self.data.qpos[self._arm_q].copy()
+            else:
+                self._target_q, target_ee = self._sample_arm_target(self._target_base)
             anchor = self._target_base if self._target_base is not None else self._base_pose()
             self._target_ee_local = self._pose_in_base_frame(target_ee, anchor)
             self._target_ee = target_ee
@@ -383,6 +393,12 @@ class PandaOmronWbcBackend:
         self._target_ee_local = None
         self._teacher_phase = "arm"
         self._target_torso = float(self.data.qpos[self._torso_q])
+        torso = (getattr(case, "scene", None) or {}).get("torso_height_m")
+        if isinstance(torso, (int, float)) and np.isfinite(torso):
+            limits = self.profile.torso.joints[0].position_limit
+            self._target_torso = float(np.clip(torso, *limits))
+            self.data.qpos[self._torso_q] = self._target_torso
+            self.data.qvel[self._torso_v] = 0.0
         self.data.qpos[self._arm_q] = target
         mujoco.mj_forward(self.model, self.data)
         self._target_ee = _pose7(self.data.xpos[self._ee_body], self.data.xmat[self._ee_body])
@@ -469,6 +485,35 @@ class PandaOmronWbcBackend:
             self.data.qpos[self._base_q] = saved_base
             self.data.qpos[self._arm_q] = q0
             mujoco.mj_forward(self.model, self.data)
+
+    def _sample_pregrasp_target(self) -> tuple[np.ndarray, tuple[float, ...]]:
+        """Sample top-down wrist poses and intermediate starts along the reach."""
+        from emet.motion.mujoco_arm_ik import solve_pose_ik
+
+        for _ in range(40):
+            position = self.rng.uniform([0.18, -0.24, 1.03], [0.60, 0.24, 1.48])
+            yaw, pitch, roll = self.rng.uniform([-1.3, -0.4, -0.25], [1.3, 0.4, 0.25])
+            rotation = Rotation.from_euler("ZYX", [yaw, pitch, np.pi + roll]).as_matrix()
+            self.data.qpos[self._arm_q] = _READY_Q
+            ik = solve_pose_ik(
+                self.model, self.data, ee_body=_EE_BODY, joint_names=_ARM_JOINTS,
+                target_pos=position, target_rotation=rotation, max_iters=48,
+            )
+            if not ik.success:
+                continue
+            target = self.data.qpos[self._arm_q].copy()
+            pose = _pose7(self.data.xpos[self._ee_body], self.data.xmat[self._ee_body])
+            fraction = 0.0 if self.rng.random() < 0.2 else self.rng.uniform(0.45, 1.0)
+            start = _READY_Q + fraction * (target - _READY_Q)
+            start = np.clip(start + self.rng.uniform(-0.045, 0.045, 7), self._arm_low, self._arm_high)
+            for fraction in np.linspace(1.0, 0.0, 9):
+                self.data.qpos[self._arm_q] = start + fraction * (target - start)
+                mujoco.mj_forward(self.model, self.data)
+                if self._posture_blocked():
+                    break
+            else:
+                return target, pose
+        raise RuntimeError("could not sample a collision-free Panda pregrasp path")
 
     def _sample_base_target(self) -> tuple[float, float, float] | None:
         if self.rng.random() >= self.base_goal_probability:
