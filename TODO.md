@@ -34,6 +34,18 @@ success and no GT actor inputs.
 - [ ] Observed (no-GT) RGB-D object/receptacle target provider + strict no-GT
       benchmark gate on sink and cabinet; merged-scene adapters for
       Stretch/Sourccey/RB-Y1.
+- [ ] Connect Panda Omron's observed RGB-D and proprioception to the learned
+      WBC through the agent's physical `pick_place` entry point. On the native
+      target-split cabinet start (seed 0, layout 2, style 2), `find_objects`
+      confirms the sponge from the initial pose and commits it to memory.
+      `pick_place` returns `observed_scene_unavailable` because the live
+      agent has no observed execution adapter for this robot.
+- [ ] Keep blind-start navigation as a separate acceptance case. The sponge
+      start had one occupied 2D footprint cell and 19 unobserved cells after
+      the simulator idle drift was fixed. Fresh RGB-D put the sponge inside
+      approach range, so this episode does not exercise base recovery. Test
+      a reset where motion is required and retain the measured start pose,
+      obstacle and floor maps, first rejected sweep, and executed trajectory.
 - [ ] Regenerate a valid `reached=False` hard-posture train/test split;
       `hard_posture` remains `planned` until then.
 
