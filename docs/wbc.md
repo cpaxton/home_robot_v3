@@ -336,6 +336,11 @@ reach, loaded-arm, and turn coverage during fine-tuning. Run
 `scripts/eval_wbc_hard_cases.py` on a separate test split with measured torso
 heights, then compare the candidate on the same RoboCasa episodes.
 
+Add `pinch_hold` to that subtask list to train low-torso wrist tracking while
+the fingers move. It varies the initial opening, closing travel, and speed.
+An episode can pass after the close command finishes and the wrist meets the
+settled tracking criterion. Test object retention separately in the kitchen.
+
 ### 4.6 Validate the data
 
 - `attempt.reached is False` for every accepted case.

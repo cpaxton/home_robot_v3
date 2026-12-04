@@ -78,6 +78,31 @@ def test_pregrasp_suite_replays_top_down_waypoints_at_low_torso_height():
 
 
 @pytest.mark.sim
+def test_pinch_hold_moves_the_fingers_before_reporting_a_settled_reach():
+    backend = PandaOmronWbcBackend(
+        seed=137, base_goal_probability=0.0, torso_range=(0.0, 0.12),
+        arm_goal_mode="pinch_hold",
+    )
+    env = WbcGymEnv(backend, horizon_s=5.0, control_dt=0.05)
+    try:
+        env.reset(seed=137)
+        opened = backend.data.qpos[backend._grip_q].copy()
+        _, _, terminated, _, info = env.step(backend.teacher_action())
+        assert info["goal_ready"] is False
+        assert info["success"] is False and not terminated
+        for _ in range(80):
+            _, _, terminated, truncated, info = env.step(backend.teacher_action())
+            if terminated or truncated:
+                break
+        assert info["goal_ready"] and info["success"] and terminated
+        measured = backend.data.qpos[backend._grip_q]
+        assert np.all(np.abs(measured) < np.abs(opened))
+        np.testing.assert_allclose(measured, backend._grip_command, atol=0.003)
+    finally:
+        env.close()
+
+
+@pytest.mark.sim
 def test_pandaomron_reports_measured_contact_state():
     backend = PandaOmronWbcBackend(seed=0, base_goal_probability=0.0)
     observation = backend.reset(seed=0)

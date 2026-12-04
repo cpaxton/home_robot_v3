@@ -582,7 +582,7 @@ class WbcGymEnv(gym.Env):
             spec=self.spec,
         )
         self._elapsed += self.control_dt
-        success = components["success"] > 0.5
+        success = components["success"] > 0.5 and bool(info.get("goal_ready", True))
         self._success_time = self._success_time + self.control_dt if success else 0.0
         terminated = bool(backend_terminated) or (success and self._success_time >= self.success_hold_s)
         truncated = (not terminated) and self._elapsed >= self.horizon_s

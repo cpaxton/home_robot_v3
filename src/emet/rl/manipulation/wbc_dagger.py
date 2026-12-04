@@ -70,10 +70,10 @@ class WbcSubtask:
             raise ValueError(f"{self.name} horizon must be positive")
         if self.base_goal_mode not in {"forward", "any", "turn_in_place"}:
             raise ValueError(f"{self.name} has invalid base_goal_mode")
-        if self.arm_goal_mode not in {"joint", "pregrasp"}:
+        if self.arm_goal_mode not in {"joint", "pregrasp", "pinch_hold"}:
             raise ValueError(f"{self.name} has invalid arm_goal_mode")
-        if self.arm_goal_mode == "pregrasp" and (self.base_goal or not self.arm_goal or not self.hold_base):
-            raise ValueError(f"{self.name} pregrasp requires an arm goal and a held base")
+        if self.arm_goal_mode != "joint" and (self.base_goal or not self.arm_goal or not self.hold_base):
+            raise ValueError(f"{self.name} {self.arm_goal_mode} requires an arm goal and a held base")
         if not np.isfinite(self.weight) or self.weight <= 0:
             raise ValueError(f"{self.name} weight must be positive")
         if self.active_arms is not None:
@@ -839,7 +839,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--noise-std", type=float, default=0.05)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--subtasks", default=None, help="comma-separated suite; PandaOmron also supports turn_in_place and pregrasp")
+    parser.add_argument(
+        "--subtasks", default=None,
+        help="comma-separated suite; PandaOmron also supports turn_in_place, pregrasp, and pinch_hold",
+    )
     parser.add_argument("--hard-cases", type=Path, help="JSON hard cases exported from manipulation failures")
     parser.add_argument("--hard-case-probability", type=float, default=0.0)
     args = parser.parse_args(argv)
@@ -854,6 +857,10 @@ def main(argv: list[str] | None = None) -> int:
         tasks["pregrasp"] = WbcSubtask(
             "pregrasp", True, False, True, 0.15, 5.0, weight=0.65,
             torso_range=(0.0, 0.12), arm_goal_mode="pregrasp",
+        )
+        tasks["pinch_hold"] = WbcSubtask(
+            "pinch_hold", True, False, True, 0.15, 5.0, weight=0.65,
+            torso_range=(0.0, 0.12), arm_goal_mode="pinch_hold",
         )
     unknown = set(requested) - set(tasks)
     if unknown:

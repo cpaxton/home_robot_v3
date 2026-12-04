@@ -116,10 +116,10 @@ class PandaOmronWbcBackend:
             raise ValueError("goal probabilities must be in [0, 1]")
         if base_goal_mode not in {"forward", "any", "turn_in_place"}:
             raise ValueError("base_goal_mode must be forward, any, or turn_in_place")
-        if arm_goal_mode not in {"joint", "pregrasp"}:
-            raise ValueError("arm_goal_mode must be joint or pregrasp")
-        if arm_goal_mode == "pregrasp" and (base_goal_probability or arm_goal_probability != 1.0):
-            raise ValueError("pregrasp requires a stationary base and an arm goal")
+        if arm_goal_mode not in {"joint", "pregrasp", "pinch_hold"}:
+            raise ValueError("arm_goal_mode must be joint, pregrasp, or pinch_hold")
+        if arm_goal_mode != "joint" and (base_goal_probability or arm_goal_probability != 1.0):
+            raise ValueError(f"{arm_goal_mode} requires a stationary base and an arm goal")
 
         self.control_dt = float(control_dt)
         self.target_range = float(target_range)
@@ -230,7 +230,7 @@ class PandaOmronWbcBackend:
         self._target_ee = None
         self._target_ee_local = None
         if self.rng.random() < self.arm_goal_probability:
-            if self.arm_goal_mode == "pregrasp":
+            if self.arm_goal_mode != "joint":
                 self._target_q, target_ee = self._sample_pregrasp_target()
                 self._joint_command = self.data.qpos[self._arm_q].copy()
             else:
@@ -240,7 +240,20 @@ class PandaOmronWbcBackend:
             self._target_ee = target_ee
         self._teacher_phase = "base" if self._target_base is not None else "arm"
         self._elapsed = 0.0
+        if self.arm_goal_mode == "pinch_hold":
+            self._pinch_open = float(self.rng.uniform(0.032, 0.04))
+            self._pinch_closed = float(self.rng.uniform(0.008, 0.030))
+            self._pinch_duration = float(self.rng.uniform(0.25, 0.85))
+            self._grip_command[:] = self._pinch_command(0.0)
+            self.data.qpos[self._grip_q] = self._grip_command
+            self.data.ctrl[self._grip_act] = self._grip_command
+            mujoco.mj_forward(self.model, self.data)
         return self._observation()
+
+    def _pinch_command(self, elapsed: float) -> tuple[float, float]:
+        progress = min(1.0, elapsed / self._pinch_duration)
+        aperture = self._pinch_open + progress * (self._pinch_closed - self._pinch_open)
+        return aperture, -aperture
 
     def step(self, command: ServoCommand, dt: float) -> tuple[WbcObservation, bool, dict[str, Any]]:
         if not np.isfinite(float(dt)) or abs(float(dt) - self.control_dt) > 1e-9:
@@ -270,8 +283,11 @@ class PandaOmronWbcBackend:
             bias = np.divide(friction, gain, out=np.zeros(3), where=gain > 1e-6)
             base_ctrl = compensate_planar_stiction(rates, bias)
         self.data.ctrl[self._base_act] = base_ctrl
-        if "right" in command.grippers:
-            values = np.asarray(command.grippers["right"].values, dtype=np.float64)
+        grip = command.grippers.get("right")
+        pinch = self.arm_goal_mode == "pinch_hold"
+        if grip is not None or pinch:
+            requested = self._pinch_command(self._elapsed + self.control_dt) if pinch else grip.values
+            values = np.asarray(requested, dtype=np.float64)
             if values.shape != (2,) or not np.isfinite(values).all():
                 raise ValueError("PandaOmron gripper command must contain two finite values")
             desired = np.asarray([np.clip(values[0], *self._grip_limits[0]), np.clip(values[1], *self._grip_limits[1])])
@@ -293,6 +309,7 @@ class PandaOmronWbcBackend:
                 **contact.to_info(),
                 "collision_measured": True,
                 "contact_state_available": True,
+                "goal_ready": not pinch or self._elapsed >= self._pinch_duration,
                 "wheel_lift": False,
                 "invalid_physics": terminated,
                 "elapsed_s": self._elapsed,
@@ -366,7 +383,10 @@ class PandaOmronWbcBackend:
                 ArmAction(
                     name="right",
                     joint_torques=tuple(float(v) for v in torque),
-                    gripper=GripperCommand(values=self._teacher_gripper),
+                    gripper=GripperCommand(
+                        values=self._pinch_command(self._elapsed + self.control_dt)
+                        if self.arm_goal_mode == "pinch_hold" else self._teacher_gripper
+                    ),
                 ),
             ),
         )
@@ -490,8 +510,10 @@ class PandaOmronWbcBackend:
         """Sample top-down wrist poses and intermediate starts along the reach."""
         from emet.motion.mujoco_arm_ik import solve_pose_ik
 
+        pinch = self.arm_goal_mode == "pinch_hold"
+        height_range = (0.99, 1.25) if pinch else (1.03, 1.48)
         for _ in range(40):
-            position = self.rng.uniform([0.18, -0.24, 1.03], [0.60, 0.24, 1.48])
+            position = self.rng.uniform([0.18, -0.24, height_range[0]], [0.60, 0.24, height_range[1]])
             yaw, pitch, roll = self.rng.uniform([-1.3, -0.4, -0.25], [1.3, 0.4, 0.25])
             rotation = Rotation.from_euler("ZYX", [yaw, pitch, np.pi + roll]).as_matrix()
             self.data.qpos[self._arm_q] = _READY_Q
@@ -503,7 +525,10 @@ class PandaOmronWbcBackend:
                 continue
             target = self.data.qpos[self._arm_q].copy()
             pose = _pose7(self.data.xpos[self._ee_body], self.data.xmat[self._ee_body])
-            fraction = 0.0 if self.rng.random() < 0.2 else self.rng.uniform(0.45, 1.0)
+            if pinch:
+                fraction = self.rng.uniform(0.80, 1.00)
+            else:
+                fraction = 0.0 if self.rng.random() < 0.2 else self.rng.uniform(0.45, 1.0)
             start = _READY_Q + fraction * (target - _READY_Q)
             start = np.clip(start + self.rng.uniform(-0.045, 0.045, 7), self._arm_low, self._arm_high)
             for fraction in np.linspace(1.0, 0.0, 9):
