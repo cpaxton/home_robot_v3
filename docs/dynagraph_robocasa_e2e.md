@@ -225,3 +225,20 @@ to the test. This preflight measures reset validity. Score mobile
 manipulation separately with native task predicates after the
 observation-only agent run and report blind-floor recovery outcomes on
 those same episodes.
+
+### Original RoboCasa target-split starts
+
+Use the native reset directly when measuring the upstream Panda Omron starts.
+The following check records the task instruction, base pose, contact pairs, and
+solved normal forces before the robot receives a command.
+
+```bash
+uv run python scripts/check_robocasa_panda_starts.py --output native-starts.jsonl
+```
+
+For seeds 0–9 per task, four of ten sink starts and two of ten cabinet starts
+had chassis contact with a cabinet door or handle. Penetration in those six
+starts ranged from 0.87 to 5.72 mm. The sink mug at seed 0 (layout and style 9)
+had a contact-free reset and an RGB-D floor-coverage rejection at the measured
+base pose. Keep these contact and coverage outcomes in the evaluation record
+for the original resets.
