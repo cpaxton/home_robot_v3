@@ -83,8 +83,12 @@ class ObservationLayout:
     def size(self) -> int:
         return sum(width for _, width in self.fields)
 
-    def encode(self, observation: WbcObservation, *, normalize: bool = True) -> np.ndarray:
-        return encode_observation(observation, self.profile, layout=self, normalize=normalize)
+    def encode(
+        self, observation: WbcObservation, *, normalize: bool = True, include_wrist_contact: bool = True
+    ) -> np.ndarray:
+        return encode_observation(
+            observation, self.profile, layout=self, normalize=normalize, include_wrist_contact=include_wrist_contact
+        )
 
 
 @dataclass(frozen=True)
@@ -252,8 +256,9 @@ def encode_observation(
     layout: ObservationLayout | None = None,
     occupancy_shape: tuple[int, int, int] | None = None,
     normalize: bool = True,
+    include_wrist_contact: bool = True,
 ) -> np.ndarray:
-    """Encode one contract observation into the fixed training layout."""
+    """Encode the observation, optionally leaving wrist contact channels unavailable to the actor."""
     if layout is None:
         layout = wbc_observation_layout(profile, occupancy_shape=occupancy_shape)
     if layout.profile != profile:
@@ -404,7 +409,7 @@ def encode_observation(
                     ]
                 put(f"{prefix}.gripper_target", target)
 
-        if layout.include_contact:
+        if layout.include_contact and include_wrist_contact:
             contact = arm.contact
             put(f"{prefix}.has_contact_state", [contact is not None])
             put(f"{prefix}.contact_flag", [bool(contact.in_contact) if contact is not None else False])
@@ -529,8 +534,10 @@ class WbcGymEnv(gym.Env):
             **self.contact_info(observation),
         }
 
-    def encode(self, observation: WbcObservation) -> np.ndarray:
-        return self.layout.encode(observation, normalize=self.normalize_observations)
+    def encode(self, observation: WbcObservation, *, include_wrist_contact: bool = True) -> np.ndarray:
+        return self.layout.encode(
+            observation, normalize=self.normalize_observations, include_wrist_contact=include_wrist_contact
+        )
 
     @staticmethod
     def contact_info(observation: WbcObservation) -> dict[str, bool]:

@@ -602,7 +602,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--base-standoff", type=float, default=0.55)
     parser.add_argument("--place-standoff", type=float, default=0.58)
-    parser.add_argument("--observe-contact", action="store_true", help="include wrist and finger measurements in WBC inputs")
+    parser.add_argument("--observe-contact", action="store_true", help="capture wrist and finger contact measurements")
+    parser.add_argument(
+        "--grasp-wrist-feedback", action="store_true",
+        help="feed wrist contact to the grasp actor when using a checkpoint trained with it",
+    )
     controller_mode = parser.add_mutually_exclusive_group()
     controller_mode.add_argument("--feedback-carry", action="store_true", help="use guarded robot feedback for loaded transport")
     controller_mode.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
@@ -728,11 +732,17 @@ def main(argv: list[str] | None = None) -> int:
     carry_guard = None
     slip_oracle = None
     rollout_slip: list[tuple[float, float, bool]] = []
+    grasp_in_progress = False
 
     def action(*, loaded_transport: bool = False) -> np.ndarray:
         use_teacher = (args.teacher or args.feedback_carry) if loaded_transport else teacher_outside_transport
         observation = backend._observation()
-        obs_vec = wbc.encode(observation)
+        # Wrist F/T changes abruptly when the pads touch the payload. The
+        # dry-pinch actor uses finger feedback during grasp; full observations
+        # remain available to the collision and retention checks.
+        obs_vec = wbc.encode(
+            observation, include_wrist_contact=not grasp_in_progress or args.grasp_wrist_feedback
+        )
         teacher_vec = None
         if use_teacher or args.save_rollout is not None or args.replay_policy != "both":
             teacher_vec = np.asarray(backend.teacher_action(), dtype=np.float32)
@@ -800,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         "source_revision": source_revision,
         "observation_layout_version": OBSERVATION_LAYOUT_VERSION,
         "observe_contact": args.observe_contact,
+        "grasp_actor_wrist_feedback": args.observe_contact and args.grasp_wrist_feedback,
         "stages": stages,
         "env_name": args.env_name,
         "layout": args.layout,
@@ -1058,6 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
                 if terminated or truncated:
                     break
 
+        grasp_in_progress = True
         backend.set_gripper(True)
         T_hand_start = _body_T(env, "robot0_right_hand")
         _ramp_ee(
@@ -1158,6 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
             summary["failure_stage"] = "lift_check"
             print("GRASP FAILED: object was not retained through the lift", flush=True)
             return 1
+        grasp_in_progress = False
 
         # Stage 2: pull out from any overhead cabinet while rising to carry pose.
         forward_xy = np.array([np.cos(base_yaw), np.sin(base_yaw), 0.0], dtype=np.float64)

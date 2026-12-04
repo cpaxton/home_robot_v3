@@ -341,6 +341,12 @@ the fingers move. It varies the initial opening, closing travel, and speed.
 An episode can pass after the close command finishes and the wrist meets the
 settled tracking criterion. Test object retention separately in the kitchen.
 
+For RoboCasa Panda grasp and initial lift, `--observe-contact` supplies measured
+finger forces to the policy and retains wrist measurements for verification.
+The actor gets wrist contact after the initial lift. Use
+`--grasp-wrist-feedback` with a checkpoint trained on wrist measurements
+during object contact.
+
 ### 4.6 Validate the data
 
 - `attempt.reached is False` for every accepted case.
