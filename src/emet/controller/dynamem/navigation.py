@@ -17,6 +17,7 @@ from emet.controller.dynamem.constants import (
     DYNAMEM_NAV_MAX_HOPS,
     _finite_xyz_traj_target,
 )
+from emet.controller.dynamem.relative_motion import motion_capabilities
 from emet.controller.habitat_nav import (
     NavAttemptResult,
     goal_key_xy,
@@ -345,6 +346,22 @@ def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False
     return True, None
 
 
+def _ground_visible_approach(ground, text, base_pose, distance_range):
+    """Confirm a manipulation approach from current RGB-D and base pose."""
+    result = ground(text)
+    xyz = (result.get("geometry") or {}).get("xyz")
+    if not result.get("ok") or not _finite_xyz_traj_target(xyz):
+        return None
+    xyz = np.asarray(xyz, dtype=float).reshape(-1)[:3]
+    delta = xyz[:2] - base_pose[:2]
+    distance = np.linalg.norm(delta)
+    if distance_range[0] <= distance <= distance_range[1]:
+        yaw_error = np.arctan2(delta[1], delta[0]) - base_pose[2]
+        if np.cos(yaw_error) >= np.cos(np.deg2rad(30)):
+            return xyz
+    return None
+
+
 def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
     """
     This function is used to navigate the robot give text query.
@@ -371,6 +388,15 @@ def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
     self.robot.switch_to_navigation_mode()
 
     start = self._current_planning_xyt()
+    distance_range = motion_capabilities(self).get("navigation_approach_distance_m") if text else None
+    ground = getattr(self, "ground_current_view", None)
+    verify_approach = distance_range and callable(ground)
+    if verify_approach and not getattr(self, "query_driven_memory", False):
+        xyz = _ground_visible_approach(ground, text, start, distance_range)
+        if xyz is not None:
+            self._last_nav_plan = {"mode": "navigation", "outcome": "ok", "localize_source": "current_rgbd"}
+            self._record_nav_plan_fields(arrival_grounding="grounded", arrival="visible_from_current_pose", path_m=0.0)
+            return True, xyz
     # Chunked A* (8 wps) must resume the leftover goal. Mapping used to call
     # execute_action("") once per "explore step", drop leftover, and pick a new
     # frontier — so long kitchen paths never finished and look-at never ran.
@@ -447,6 +473,13 @@ def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
             if text and plan_meta.get("mode") == "exploration":
                 self._record_nav_plan_fields(outcome="ok_chunk")
                 return False, None
+            if verify_approach and not getattr(self, "query_driven_memory", False):
+                xyz = _ground_visible_approach(ground, text, self._current_planning_xyt(), distance_range)
+                if xyz is None:
+                    self._mark_nav_goal_blocked(reason="approach_not_confirmed_at_arrival")
+                    return None, None
+                self._record_nav_plan_fields(outcome="ok", arrival_grounding="grounded")
+                return True, xyz
             self._record_nav_plan_fields(outcome="ok")
             return True, route.target_xyz
         # Chunk: execute, grow the voxel/graph at this pose, resume leftover.
@@ -784,7 +817,11 @@ def process_text(self, text, start_pose):
     if point is None and res is None:
         # Query arrival has an actual RGB-D visibility gate; legacy callers keep
         # their existing planar heuristic until they adopt that contract.
-        visibility = {"require_planar_visibility": False} if query_mode and mode == "navigation" else {}
+        distance_range = motion_capabilities(self).get("navigation_approach_distance_m") if mode == "navigation" else None
+        visual_approach = distance_range and callable(getattr(self, "ground_current_view", None))
+        visibility = {"require_planar_visibility": False} if mode == "navigation" and (query_mode or visual_approach) else {}
+        if distance_range:
+            visibility["distance_range"] = distance_range
         point = self.space.sample_navigation(
             start_pose,
             self.planner,

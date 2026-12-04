@@ -1140,6 +1140,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         }
         if robot_name == "panda_omron":
             caps["turn_in_place"] = True
+            caps["navigation_approach_distance_m"] = [0.32, 0.95]
         if getattr(self, "_observed_only", False):
             caps["observed_only"] = True
             if robot_name == "panda_omron":

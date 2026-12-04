@@ -24,6 +24,7 @@ from emet.config.embodied_agent_config import (
     coerce_embodied_agent_for_memory_backend,
     normalize_memory_backend,
 )
+from emet.controller.dynamem.relative_motion import motion_capabilities
 from emet.controller.operations import GraspObjectOperation
 from emet.controller.task.emote import EmoteTask
 from emet.controller.task.pickup.hand_over_task import HandOverTask
@@ -219,10 +220,11 @@ class DynamemTaskExecutor:
             logger.error(f"Navigation Failure: Could not find the object {target_object}")
             return None
         cv2.imwrite(target_object + ".jpg", self.robot.get_observation().rgb[:, :, [2, 1, 0]])
-        self.robot.switch_to_navigation_mode()
-        xyt = self.robot.get_base_pose()
-        xyt[2] = xyt[2] + np.pi / 2
-        self.robot.move_base_to(xyt, blocking=True)
+        if not motion_capabilities(self.agent).get("navigation_approach_distance_m"):
+            self.robot.switch_to_navigation_mode()
+            xyt = self.robot.get_base_pose()
+            xyt[2] = xyt[2] + np.pi / 2
+            self.robot.move_base_to(xyt, blocking=True)
         return point
 
     def _can_sim_gt_manip(self) -> bool:
