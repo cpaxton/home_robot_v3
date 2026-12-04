@@ -15,6 +15,8 @@ _ACTIONS = (
     ("move_forward", 0.10),
     ("rotate_base", -15.0),
     ("rotate_base", 15.0),
+    ("move_backward", 0.10),
+    ("move_backward", 0.05),
 )
 
 
@@ -61,6 +63,8 @@ def _base_candidates(agent, start, *, allow_unobserved=False):
 
 def recover_blind_spawn(agent):
     """Collect up to two stationary views, then attempt at most one validated move."""
+    from emet.controller.dynamem.navigation import _save_navigation_evidence
+
     if not supports_relative_motion(agent):
         return {"ok": False, "status": "validated_motion_unavailable"}
     plan = getattr(agent, "_last_nav_plan", None) or {}
@@ -115,6 +119,7 @@ def recover_blind_spawn(agent):
                     agent.update(full_perception=False)
                     if len(agent.voxel_map.observations) <= count:
                         status = "navigation_map_update_missing"
+            _save_navigation_evidence(agent, start, agent._current_planning_xyt(), source="recovery", motion=motion)
             return {
                 "ok": status == "ok", "status": status,
                 "views": views, "base_candidates": candidates, "motion": motion,
@@ -134,6 +139,7 @@ def recover_blind_spawn(agent):
             return {"ok": False, "status": result["status"], "views": views}
 
     agent._last_nav_plan = plan
+    _save_navigation_evidence(agent, start, start, source="recovery", motion={"candidates": candidates})
     return {
         "ok": False, "status": "no_validated_recovery_move", "views": views,
         "base_candidates": candidates, "footprint": look._rejected_footprint_status(agent, pose),

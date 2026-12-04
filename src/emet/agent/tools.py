@@ -101,6 +101,8 @@ def navigation_feedback(agent: Any | None) -> dict:
         "min_clearance_required_m",
         "footprint",
         "approach_sampling",
+        "floor_blocker_at_start",
+        "floor_recovery",
         "prospective_goal",
         "frontier_sampling",
     )
@@ -582,6 +584,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         task_ok = keep_going and bool(getattr(executor, "_last_exec_ok", True))
         agent = _agent_from_context(context)
         plan_line = format_last_nav_plan_summary(agent)
+        feedback = navigation_feedback(agent)
         outcome = (getattr(agent, "_last_nav_plan", None) or {}).get("outcome") if agent else None
         head = format_nav_outcome_head(outcome, ok=task_ok, verb="Find")
         parts = [head]
@@ -595,7 +598,12 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         if isinstance(outcome, str) and outcome.startswith("rejected_swept_footprint:"):
             parts.append("The planner rejected this sweep before dispatching it.")
         if outcome == "insufficient_floor_coverage":
-            parts.append("The target is localized. The unvalidated approach pose is for planning only. Use observe_floor with target_blocker=true before retrying.")
+            if feedback.get("floor_blocker_at_start"):
+                parts.append("Missing floor coverage blocks the sweep at the current base pose.")
+                if not feedback.get("floor_recovery"):
+                    parts.append("Use observe_floor with recover=true before retrying.")
+            else:
+                parts.append("The target is localized. The unvalidated approach pose is for planning only. Use observe_floor with target_blocker=true before retrying.")
         if outcome in {
             "user_cancelled",
             "aborted_waypoint_timeout",
@@ -610,7 +618,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
             "ok": task_ok,
             "status": outcome or ("ok" if task_ok else "failed"),
             "note": " ".join(parts),
-            "navigation": navigation_feedback(agent),
+            "navigation": feedback,
         }
 
     tools.append(_bind("find_objects", func=find_objects))

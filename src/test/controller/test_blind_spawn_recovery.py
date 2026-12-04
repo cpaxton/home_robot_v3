@@ -31,7 +31,9 @@ def test_blocked_recovery_uses_no_more_than_two_views(monkeypatch):
     result = blind_spawn.recover_blind_spawn(agent)
     assert result["status"] == "no_validated_recovery_move"
     assert capture.call_count == 2
-    assert len(result["base_candidates"]) == 4
+    assert {candidate["action"] for candidate in result["base_candidates"]} == {
+        "move_forward", "move_backward", "rotate_base",
+    }
     agent._execute_validated_waypoints.assert_not_called()
 
 
