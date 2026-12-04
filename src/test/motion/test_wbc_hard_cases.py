@@ -112,6 +112,7 @@ def test_hard_cases_capture_scene_context():
     target = (0.2, 0.1, 0.4, -1.9, 0.0, 2.4, 0.8)
     record = _record(initial, target)
     record["attempt"]["op"] = "grasp"
+    record["attempt"]["torso_height_m"] = 0.045
     record["context"].update(
         {
             "object_body": "obj_main",
@@ -127,6 +128,7 @@ def test_hard_cases_capture_scene_context():
     assert case.scene["receptacle_body"] == "cab_main"
     assert case.scene["layout"] == 1
     assert case.scene["style"] == 1
+    assert case.scene["torso_height_m"] == 0.045
 
 
 def test_hard_cases_json_roundtrip(tmp_path):
@@ -156,9 +158,12 @@ def test_pandaomron_replays_a_hard_case_posture():
         initial_q=(0.02, -0.51, 0.04, -1.93, 0.0, 2.60, 0.66),
         target_q=(-0.01, -0.20, 0.01, -2.29, 0.0, 2.48, 0.65),
         failure_mode="tracking_failed",
+        scene={"torso_height_m": 0.045},
     )
     observation = backend.load_hard_case(case)
     assert observation is not None
+    assert observation.torso.position == (0.045,)
+    assert observation.torso.target == (0.045,)
     assert np.allclose(observation.arms[0].joint_position, case.initial_q)
     assert observation.arms[0].ee_target is not None
     assert observation.arms[0].target_mask == (True, True)

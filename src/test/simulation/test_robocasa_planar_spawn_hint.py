@@ -256,3 +256,50 @@ def test_robosuite_spawn_hint_xy_fills_yaw_from_current_base(mock_find):
     passed = mock_find.call_args.kwargs["spawn_hint_xyt"]
     assert abs(float(passed[2]) - expected_yaw) < 1e-6
     np.testing.assert_allclose(passed[:2], [1.5, -2.0], atol=1e-6)
+
+
+@pytest.mark.skipif(not RUN_SIM_TESTS, reason="RUN_SIM_TESTS=0")
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    ("task", "layout"),
+    [
+        ("PickPlaceCounterToSink", 1),
+        ("PickPlaceCounterToSink", 2),
+        ("PickPlaceCounterToSink", 3),
+        ("PickPlaceCounterToCabinet", 1),
+    ],
+)
+def test_panda_robocasa_spawn_has_no_penetration(monkeypatch, task, layout):
+    from emet.motion.mujoco_collision import MujocoSceneCollisionChecker
+    from emet.simulation import mujoco_server
+    from emet.simulation.robosuite_server import BaseZmqServer, RobosuiteZmqServer
+
+    class ResetComplete(Exception):
+        pass
+
+    def check_before_transport(server):
+        model, data = server._mjmodel, server._mjdata
+        checker = MujocoSceneCollisionChecker(model, robot_body=server._spec.base_link_name)
+        assert server._planar_autoplace_world_xyt is not None
+        assert not checker.configuration_collides(model, data), checker.last_contacts
+        for _ in range(round(2.0 / model.opt.timestep)):
+            server._step_controlled_physics_once()
+            assert not checker.configuration_collides(model, data), checker.last_contacts
+        raise ResetComplete
+
+    monkeypatch.setenv("EMET_SIM_OBSERVED_ONLY", "1")
+    monkeypatch.setenv("EMET_PHYSICAL_EXECUTION", "1")
+    monkeypatch.setenv("EMET_ROBOSUITE_AUTOPLACE", "1")
+    monkeypatch.setattr(BaseZmqServer, "__init__", lambda self, **kwargs: None)
+    monkeypatch.setattr(BaseZmqServer, "start", check_before_transport)
+    monkeypatch.setattr(RobosuiteZmqServer, "stop", lambda self: None)
+
+    with pytest.raises(ResetComplete):
+        mujoco_server.main(
+            [
+                "--use-robocasa", "--robot", "panda_omron", "--headless",
+                "--robocasa-task", task, "--robocasa-layout", str(layout),
+                "--robocasa-style", "1", "--seed", "0",
+            ],
+            standalone_mode=False,
+        )

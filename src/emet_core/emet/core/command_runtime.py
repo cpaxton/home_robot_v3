@@ -230,7 +230,7 @@ class CommandRuntime(ReactiveRuntime):
                     self.command_tracker.transition(session, sequence, status, result=result)
                     self._navigation_command = None
                 else:
-                    self._finish_cancel("failed", "navigation controller did not reach the goal", result=result)
+                    self._finish_cancel("failed", result.get("reason", "navigation controller did not reach the goal"), result=result)
 
     def _finish_cancel(self, status, reason, *, result=None):
         session, sequence, context = self._navigation_command

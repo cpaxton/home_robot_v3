@@ -29,6 +29,7 @@ PANDA_OMRON_BASE_ACTUATORS = (
     "mobilebase0_actuator_mobile_yaw",
 )
 PANDA_OMRON_ARM_JOINTS = tuple(f"robot0_joint{i}" for i in range(1, 8))
+PANDA_OMRON_RECOVERY_TUCK_Q = (0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.0)
 PANDA_OMRON_ARM_ACTUATORS = tuple(f"robot0_joint{i}_act" for i in range(1, 8))
 PANDA_OMRON_JOINT_NAMES = [
     *PANDA_OMRON_BASE_JOINTS,
@@ -85,14 +86,15 @@ class PandaOmronBackend(RobotBackend):
             name="panda_omron",
             dof=len(PANDA_OMRON_JOINT_NAMES),
             joint_names=list(PANDA_OMRON_JOINT_NAMES),
-            camera_names=["agentview", "robot0_eye_in_hand"],
+            camera_names=["robot0_agentview_center", "robot0_eye_in_hand"],
             urdf_path=None,
             mjcf_path=None,
             scene_provides_mjcf=True,
             actuator_names=list(PANDA_OMRON_ACTUATOR_NAMES),
             base_actuator_names=PANDA_OMRON_BASE_ACTUATORS,
             base_link_name="mobilebase0_base",
-            footprint=Footprint(width=0.50, length=0.50, width_offset=0.0, length_offset=0.0),
+            # Omron's collision box is 0.70 m long and centered behind the base frame.
+            footprint=Footprint(width=0.50, length=0.70, length_offset=-0.20),
             planar_base_joint_names=PANDA_OMRON_BASE_JOINTS,
             default_arm="right",
             live_ik_correction=False,

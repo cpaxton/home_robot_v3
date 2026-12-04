@@ -213,6 +213,7 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
         blocked=None,
         *,
         require_planar_visibility: bool = True,
+        retain_heading: bool = False,
         distance_range: tuple[float, float] | None = None,
     ) -> np.ndarray | None:
         """Sample a position near the mask and return.
@@ -271,6 +272,8 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
         rejected = {"blocked": 0, "outside_range": 0, "footprint": 0, "visibility": 0}
         nearest_reachable_m = float("inf")
         footprint_reasons = {}
+        prospective_xyt = None
+        initial_distance = float(np.hypot(float(start[0]) - px, float(start[1]) - py))
 
         for min_standoff in standoffs:
             for selected_target in selected_targets:
@@ -281,7 +284,9 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
                 if blocked and (round(float(selected_x), 2), round(float(selected_y), 2)) in blocked:
                     rejected["blocked"] += 1
                     continue
-                theta = self.compute_theta(selected_x, selected_y, px, py)
+                if retain_heading and dist_xy + 0.05 >= initial_distance:
+                    continue
+                theta = float(start[2]) if retain_heading else self.compute_theta(selected_x, selected_y, px, py)
 
                 if not exploration and dist_xy <= min_standoff:
                     rejected["outside_range"] += 1
@@ -294,10 +299,12 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
                     rejected["footprint"] += 1
                     reason = self.last_validity.get("reason", "unknown")
                     footprint_reasons[reason] = footprint_reasons.get(reason, 0) + 1
+                    if reason == "unobserved_footprint" and prospective_xyt is None:
+                        prospective_xyt = [float(selected_x), float(selected_y), float(theta)]
                     continue
 
                 ok = True
-                if dist_xy <= 0.5:
+                if require_planar_visibility and dist_xy <= 0.5:
                     step_i = int(np.sign(target_x - sx_i)) if target_x != sx_i else 0
                     step_j = int(np.sign(target_y - sy_i)) if target_y != sy_i else 0
                     ni, nj = sx_i + step_i, sy_i + step_j
@@ -310,7 +317,7 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
                 # the caller must verify the target from the resulting view.
                 # Keep this planar visibility heuristic for free-space frontiers.
                 if (
-                    (exploration or require_planar_visibility)
+                    require_planar_visibility
                     and ok
                     and not self._line_of_sight_clear(obstacles, sx_i, sy_i, target_x, target_y)
                 ):
@@ -338,6 +345,8 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
             "rejected": rejected,
             "footprint_reasons": footprint_reasons,
         }
+        if prospective_xyt is not None:
+            self.last_target_sampling["unvalidated_approach_xyt"] = prospective_xyt
         if distance_range is not None:
             # Distinguish missing observations from disconnected approach space.
             # These are center-cell diagnostics, NOT full-footprint certificates.
@@ -635,6 +644,7 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
         *,
         blocked=None,
         require_planar_visibility=True,
+        retain_heading=False,
         distance_range=None,
     ):
         plt.clf()
@@ -648,6 +658,7 @@ class SparseVoxelMapNavigationSpace(SparseVoxelMapNavigationSpaceBase):
             exploration=mode != "navigation",
             blocked=blocked,
             require_planar_visibility=require_planar_visibility,
+            retain_heading=retain_heading,
             distance_range=distance_range,
         )
         logger.debug("sample_navigation point=%s goal=%s", point, goal)

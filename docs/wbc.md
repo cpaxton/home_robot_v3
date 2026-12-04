@@ -69,6 +69,19 @@ uv run python -m emet.rl.manipulation.wbc_coverage \
   --out /tmp/wbc-gate-report.json
 ```
 
+Panda Omron's turn-in-place subtask samples signed turns from 15° to 90°
+with a fixed chassis XY target. The report includes peak XY drift and worst
+final yaw error. Select it explicitly to train or rehearse this distribution:
+
+```bash
+uv run python -m emet.rl.manipulation.wbc_dagger \
+  --robot pandaomron --subtasks turn_in_place --output /tmp/panda-turn
+```
+
+This uses the direct WBC plant. To check the swept footprint for shared-agent
+scans and `rotate_base`, run the agent with
+`--set mapping.motion_planner.obstacle_map_mode=physical`.
+
 For the other four robots, one registry consumes per-robot reports:
 
 ```bash
@@ -315,6 +328,25 @@ uv run python -m emet.rl.manipulation.wbc_dagger \
   --iterations 4 --bc-epochs 300 --selection balanced
 ```
 
+For Panda pregrasp tracking, use `--contact-curriculum --subtasks
+pregrasp,arm,wide_arm,carry_easy,turn_in_place`. The pregrasp subtask samples
+top-down wrist targets with the torso between 0 and 12 cm, and starts at
+different points along collision-checked approaches. The other subtasks retain
+reach, loaded-arm, and turn coverage during fine-tuning. Run
+`scripts/eval_wbc_hard_cases.py` on a separate test split with measured torso
+heights, then compare the candidate on the same RoboCasa episodes.
+
+Add `pinch_hold` to that subtask list to train low-torso wrist tracking while
+the fingers move. It varies the initial opening, closing travel, and speed.
+An episode can pass after the close command finishes and the wrist meets the
+settled tracking criterion. Test object retention separately in the kitchen.
+
+For RoboCasa Panda grasp and initial lift, `--observe-contact` supplies measured
+finger forces to the policy and retains wrist measurements for verification.
+The actor gets wrist contact after the initial lift. Use
+`--grasp-wrist-feedback` with a checkpoint trained on wrist measurements
+during object contact.
+
 ### 4.6 Validate the data
 
 - `attempt.reached is False` for every accepted case.
@@ -397,6 +429,85 @@ before using them for BC or DAgger.
 MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --teacher --obj-groups can --json-out /tmp/panda-sink.json
 MUJOCO_GL=egl uv run emet wbc-robocasa sweep --teacher --episodes 1 --save-data --output /tmp/panda-cabinet-sweep
 ```
+
+To isolate learned loaded transport, use a WBC checkpoint for the base and
+arm during the carry segment, with the privileged teacher handling approach,
+grasp, lift, and placement. The torso and gripper remain scripted, and task
+targets and target-contact qualification use simulator geometry.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place \
+  --policy-transport-only --observe-contact --checkpoint /path/to/carry-policy.pt \
+  --obj-groups can --json-out /tmp/panda-carry.json --save-rollout /tmp/panda-carry.npz
+```
+
+The loaded-transport speed limit applies to both teacher and policy requests.
+The stage reports the sampled base path length, object XY
+displacement during transport, minimum per-finger target force, and longest
+gap in bilateral target contact. Sustained contact loss (0.2 s) or a base
+that fails to settle aborts the transfer before placement. Rollout
+`used_teacher` flags identify which controller requested each saved action.
+`loaded_transport` flags select just the carry segment for
+`scripts/finetune_wbc_task_bc.py --transport-only`. Both teacher and policy
+rollouts include the matching expert labels when saved.
+
+To compare controllers from the same physical grasp, save the loaded handoff
+and replay just the transport segment. Snapshots carry a compiled MuJoCo scene,
+its integration state, and the controller targets. They require the same MuJoCo
+version and can be large. Replay reports `transport_success`.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --teacher --observe-contact \
+  --obj-groups can --save-transport-state /tmp/panda-carry-start.npz
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place \
+  --replay-transport-state /tmp/panda-carry-start.npz --checkpoint /path/to/policy.pt \
+  --save-rollout /tmp/carry-actor-labels.npz --json-out /tmp/carry-replay.json
+```
+
+Use `--teacher` for the replay reference, or `--replay-policy base` and
+`--replay-policy arm` to run the policy on only those channels while the
+teacher controls the others. Use a separate saved grasp to evaluate a
+checkpoint trained from replay labels.
+
+For base-only DAgger, pass distinct training and evaluation handoff snapshots.
+Each round replays the current learned base with teacher arm hold, adds expert
+labels for those states, and fits the base output rows. The evaluation also
+runs both learned controllers from the held-out handoffs. Use `--channel arm`
+to collect with teacher driving and fit only the learned arm torque outputs.
+
+```bash
+uv run python scripts/dagger_wbc_carry_replay.py \
+  --train-state /tmp/panda-can.npz /tmp/panda-pear.npz --eval-state /tmp/panda-egg.npz \
+  --checkpoint /path/to/policy.pt --output /tmp/panda-base-dagger
+```
+
+Use `--feedback-carry` for an executable, checkpoint-free carry controller.
+It uses base goal feedback and model-based joint hold. The retention monitor
+pauses base commands when the wrist deviates, either finger loses force, or
+the jaws close more than 4 mm relative to the confirmed grasp. Persistent
+suspected slip stops the carry. Target-specific contact and placement scores
+still come from the simulator. The live approach, grasp, and placement use
+the privileged task harness.
+
+```bash
+MUJOCO_GL=egl uv run emet wbc-robocasa pick-place --feedback-carry \
+  --obj-groups can --json-out /tmp/panda-feedback-carry.json
+```
+
+In simulation, add `--teacher-slip-monitor label` to record object motion
+relative to the gripper without changing the controller. The saved rollout
+includes sample-aligned `oracle_slip_translation_m`, `oracle_slip_rotation_rad`,
+and `oracle_slip` fields outside the policy observations. Filter by
+`loaded_transport` before using the labels. With the teacher or feedback carry
+controller, `--teacher-slip-monitor guard` also brakes on an oracle threshold
+crossing. The defaults are 5 mm of translation or 0.15 rad of rotation.
+Use `--slip-translation-m` and `--slip-rotation-rad` to vary them in simulation.
+
+The task layer can supply the destination, approach standoff, and capped
+transport speed through the pick-place CLI. It can select the simulation
+monitor and thresholds when collecting labels. Per-step arm hold and braking
+remain in the carry controller. The simulator oracle requires access to
+the object pose and is suitable for qualification and supervision.
 
 ## 7. Troubleshooting
 

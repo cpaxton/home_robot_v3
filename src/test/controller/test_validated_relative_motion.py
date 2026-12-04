@@ -46,6 +46,7 @@ def agent_fixture(rejection=None, arrived=True):
     "tool,value,delta",
     [
         ("move_forward", 0.5, [0.5, 0, 0]),
+        ("move_backward", 0.05, [-0.05, 0, 0]),
         ("rotate_base", -90, [0, 0, -np.pi / 2]),
     ],
 )
@@ -63,6 +64,24 @@ def test_unknown_floor_rejection_never_executes():
     assert out["code"] == "motion_rejected"
     assert out["data"]["execution_started"] is False
     agent._execute_validated_waypoints.assert_not_called()
+
+
+def test_recovery_retreat_keeps_obstacle_checks_and_its_motion_limit():
+    agent = agent_fixture(rejection="rejected_swept_footprint:occupied_footprint")
+    out = execute_relative_motion(agent, "move_backward", 0.05, allow_unobserved=True)
+    assert out["code"] == "motion_rejected"
+    assert execute_relative_motion(agent, "move_backward", 0.11)["code"] == "motion_request_out_of_bounds"
+    agent._execute_validated_waypoints.assert_not_called()
+
+
+def test_recovery_retreat_uses_precision_and_rejects_success_without_motion():
+    agent = agent_fixture()
+    agent.pos_err_threshold = 0.07
+    agent.robot = SimpleNamespace(move_base_to=MagicMock(return_value=True))
+    result = execute_relative_motion(agent, "move_backward", 0.05)
+    assert agent.robot.move_base_to.call_args.kwargs["navigation_policy"] == "precision"
+    assert result["code"] == "motion_arrival_unconfirmed"
+    assert result["data"]["measured_body_delta_xyt"] == [0.0, 0.0, 0.0]
 
 
 @pytest.mark.parametrize("value", [True, None, "0.5", float("nan"), float("inf"), -0.1, 1.6])
@@ -156,3 +175,17 @@ def test_noop_motion_neither_executes_nor_charges_budget(tool, value):
     assert not out["data"]["execution_started"] and executor._n_nav == 0
     agent._filter_unsafe_nav_traj.assert_not_called()
     agent._execute_validated_waypoints.assert_not_called()
+
+
+def test_qualified_turn_uses_dedicated_policy_and_preserves_terminal_evidence():
+    agent = agent_fixture(arrived=False)
+    terminal = {"reason": "turn XY drift exceeded", "result": {"peak_xy_drift_m": 0.04, "stop_confirmed": True}}
+    agent.robot = SimpleNamespace(
+        get_emet_session=lambda: {"capabilities": {"turn_in_place": True, "observed_only": True}},
+        move_base_to=MagicMock(return_value=False),
+        _command_receipt=terminal,
+    )
+    result = execute_relative_motion(agent, "rotate_base", 45)
+    agent._execute_validated_waypoints.assert_not_called()
+    assert agent.robot.move_base_to.call_args.kwargs["navigation_policy"] == "turn_in_place"
+    assert result["data"]["turn_receipt"] == terminal

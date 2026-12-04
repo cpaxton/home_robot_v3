@@ -25,7 +25,9 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from emet.controller.manipulation.carry_retention import CarryGuard
 from emet.controller.manipulation.wbc_profiles import pandaomron_sim_profile
+from emet.eval.robocasa_scoring import native_success_after_settle
 from emet.rl.manipulation.wbc_env import OBSERVATION_LAYOUT_VERSION, WbcGymEnv
 from emet.rl.manipulation.wbc_robocasa_panda import RoboCasaPandaBackend
 from emet.rl.manipulation.wbc_training import WbcPPO
@@ -405,6 +407,52 @@ def _ramp_ee(
     return steps
 
 
+class _SlipOracle:
+    """Measure object pose change relative to the gripper in simulation."""
+
+    def __init__(self, env: Any, object_body: str, *, translation_m: float, rotation_rad: float) -> None:
+        self.env = env
+        self.object_body = _resolve_body(env, object_body)
+        self.reference = self._relative_pose()
+        self.translation_m = translation_m
+        self.rotation_rad = rotation_rad
+        self.peak_translation_m = 0.0
+        self.peak_rotation_rad = 0.0
+        self.first_crossing_step: int | None = None
+        self.steps = 0
+
+    def _relative_pose(self) -> np.ndarray:
+        gripper = _body_T(self.env, "gripper0_right_eef")
+        return np.linalg.solve(gripper, _body_T(self.env, self.object_body))
+
+    def sample(self) -> tuple[float, float, bool]:
+        pose = self._relative_pose()
+        translation = float(np.linalg.norm(pose[:3, 3] - self.reference[:3, 3]))
+        rotation = float(Rotation.from_matrix(pose[:3, :3] @ self.reference[:3, :3].T).magnitude())
+        self.peak_translation_m = max(self.peak_translation_m, translation)
+        self.peak_rotation_rad = max(self.peak_rotation_rad, rotation)
+        above_threshold = translation >= self.translation_m or rotation >= self.rotation_rad
+        if above_threshold and self.first_crossing_step is None:
+            self.first_crossing_step = self.steps
+        self.steps += 1
+        return translation, rotation, above_threshold
+
+
+class _CarryGuard(CarryGuard):
+    """Standalone benchmark wrapper for optional simulator oracle braking."""
+
+    def update(self, observation, *, oracle_slip: bool = False) -> str | None:
+        if oracle_slip:
+            return self._record("oracle_slip")
+        return super().update(observation)
+
+    @property
+    def should_abort(self) -> bool:
+        if self.reason == "oracle_slip":
+            return self.bad_steps >= int(np.ceil(0.2 / self.control_dt))
+        return super().should_abort
+
+
 def _run_base(
     wbc: WbcGymEnv,
     backend: RoboCasaPandaBackend,
@@ -417,6 +465,8 @@ def _run_base(
     settle_steps: int = 4,
     teleport: bool = False,
     carried_object: str | None = None,
+    carry_force_n: float = 1.0,
+    carry_guard: _CarryGuard | None = None,
 ) -> dict[str, Any]:
     if teleport and carried_object is None and backend.teleport_base_target():
         print(
@@ -433,22 +483,41 @@ def _run_base(
     limit = int(round(timeout_s / wbc.control_dt))
     target = np.asarray(backend._target_base, dtype=np.float64)
     resolved_carried = _resolve_body(env, carried_object) if carried_object is not None else None
+    previous_xy = np.asarray(backend._base_pose()[:2], dtype=np.float64)
+    base_path_m = 0.0
+    object_start = _body_pose(env, resolved_carried)[0].copy() if resolved_carried is not None else None
+    minimum_forces = np.full(2, np.inf)
+    contact_gap_steps = longest_gap_steps = 0
+    # Allow brief load redistribution during starts and turns.
+    contact_loss_limit = max(1, int(np.ceil(0.2 / wbc.control_dt)))
     while steps < limit:
         _, _, terminated, truncated, _ = wbc.step(action_source())
         base = np.asarray(backend._base_pose(), dtype=np.float64)
+        base_path_m += float(np.linalg.norm(base[:2] - previous_xy))
+        previous_xy = base[:2]
         xy_error = float(np.linalg.norm(base[:2] - target[:2]))
         yaw_error = abs(float(np.arctan2(np.sin(base[2] - target[2]), np.cos(base[2] - target[2]))))
         error = max(xy_error, 0.25 * yaw_error)
         good = good + 1 if error <= tolerance_m else 0
         steps += 1
-        if resolved_carried is not None and steps % 20 == 0:
-            carried_pos, _ = _body_pose(env, resolved_carried)
+        if resolved_carried is not None:
             left_n, right_n = backend.finger_target_forces(resolved_carried)
-            print(
-                f"{label}: step={steps} xy_err={xy_error:.3f} yaw_err={yaw_error:.3f} "
-                f"object={np.round(carried_pos, 3).tolist()} left_N={left_n:.2f} right_N={right_n:.2f}",
-                flush=True,
-            )
+            minimum_forces = np.minimum(minimum_forces, (left_n, right_n))
+            contact_gap_steps = contact_gap_steps + 1 if min(left_n, right_n) < carry_force_n else 0
+            longest_gap_steps = max(longest_gap_steps, contact_gap_steps)
+            if carry_guard is None and contact_gap_steps >= contact_loss_limit:
+                break
+            if steps % 20 == 0:
+                carried_pos, _ = _body_pose(env, resolved_carried)
+                print(
+                    f"{label}: step={steps} xy_err={xy_error:.3f} yaw_err={yaw_error:.3f} "
+                    f"object={np.round(carried_pos, 3).tolist()} left_N={left_n:.2f} right_N={right_n:.2f}",
+                    flush=True,
+                )
+        if carry_guard is not None and carry_guard.reason is not None:
+            good = 0
+            if carry_guard.should_abort:
+                break
         if good >= settle_steps or terminated or truncated:
             break
     print(
@@ -458,15 +527,25 @@ def _run_base(
         flush=True,
     )
 
-    return {
+    result: dict[str, Any] = {
         "steps": steps,
+        "base_path_m": base_path_m,
         "xy_error_m": xy_error if steps else None,
         "yaw_error_rad": yaw_error if steps else None,
         "settled": good >= settle_steps,
         "terminated": terminated,
         "truncated": truncated,
-        "timed_out": good < settle_steps and not (terminated or truncated),
+        "timed_out": steps >= limit and good < settle_steps and not (terminated or truncated),
     }
+    if resolved_carried is not None and object_start is not None:
+        object_end, _ = _body_pose(env, resolved_carried)
+        result["retention"] = {
+            "object_xy_displacement_m": float(np.linalg.norm(object_end[:2] - object_start[:2])),
+            "minimum_finger_force_n": minimum_forces.tolist() if steps else None,
+            "longest_bilateral_contact_gap_s": longest_gap_steps * wbc.control_dt,
+            "lost_contact": longest_gap_steps >= contact_loss_limit,
+        }
+    return result
 
 
 def _run_until(
@@ -523,8 +602,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--base-standoff", type=float, default=0.55)
     parser.add_argument("--place-standoff", type=float, default=0.58)
-    parser.add_argument("--observe-contact", action="store_true", help="include wrist and finger measurements in WBC inputs")
-    parser.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
+    parser.add_argument("--observe-contact", action="store_true", help="capture wrist and finger contact measurements")
+    parser.add_argument(
+        "--grasp-wrist-feedback", action="store_true",
+        help="feed wrist contact to the grasp actor when using a checkpoint trained with it",
+    )
+    controller_mode = parser.add_mutually_exclusive_group()
+    controller_mode.add_argument("--feedback-carry", action="store_true", help="use guarded robot feedback for loaded transport")
+    controller_mode.add_argument("--teacher", action="store_true", help="use the privileged teacher; no checkpoint")
+    controller_mode.add_argument(
+        "--policy-transport-only",
+        action="store_true",
+        help="use the checkpoint during loaded base transport and the privileged teacher for other stages",
+    )
     parser.add_argument("--teleport-base", action="store_true", help="teacher-only: snap unloaded base approach")
     parser.add_argument("--grasp-z-offset", type=float, default=0.02, help="EEF offset above object center in offset mode")
     parser.add_argument(
@@ -559,36 +649,69 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--json-out", type=Path, default=None, help="write structured episode summary JSON")
     parser.add_argument("--save-rollout", type=Path, default=None, help="save observations, expert labels, and requested actions as .npz")
+    snapshot_mode = parser.add_mutually_exclusive_group()
+    snapshot_mode.add_argument("--save-transport-state", type=Path, help="save the grasped carry handoff")
+    snapshot_mode.add_argument("--replay-transport-state", type=Path, help="run only transport from a saved handoff")
+    parser.add_argument("--replay-policy", choices=("both", "base", "arm"), default="both")
+    parser.add_argument("--teacher-slip-monitor", choices=("off", "label", "guard"), default="off")
+    parser.add_argument("--slip-translation-m", type=float, default=0.005)
+    parser.add_argument("--slip-rotation-rad", type=float, default=0.15)
     args = parser.parse_args(argv)
+    if args.teacher_slip_monitor == "guard" and not (args.teacher or args.feedback_carry):
+        parser.error("oracle braking requires --teacher or --feedback-carry")
+    if any(not np.isfinite(v) or v <= 0 for v in (args.slip_translation_m, args.slip_rotation_rad)):
+        parser.error("slip thresholds must be positive and finite")
+    if args.replay_policy != "both" and (args.replay_transport_state is None or args.teacher or args.feedback_carry):
+        parser.error("--replay-policy base/arm requires policy replay")
+    paths = [args.json_out, args.save_rollout, args.save_transport_state, args.replay_transport_state]
+    resolved_paths = [
+        (Path(f"{path}.npz") if path == args.save_rollout and path.suffix != ".npz" else path).resolve()
+        for path in paths if path is not None
+    ]
+    if len(set(resolved_paths)) != len(resolved_paths):
+        parser.error("snapshot, summary and rollout paths must be distinct")
     if args.teleport_base and not args.teacher:
         parser.error("--teleport-base requires --teacher")
+    if not 0.0 < args.transport_base_scale <= 1.0:
+        parser.error("--transport-base-scale must be in (0, 1]")
     if args.save_rollout is not None and args.save_rollout.suffix != ".npz":
         args.save_rollout = Path(f"{args.save_rollout}.npz")
-    if args.json_out is not None and args.save_rollout is not None:
-        if args.json_out.resolve() == args.save_rollout.resolve():
-            parser.error("--json-out and --save-rollout must write to different files")
-    label_with_teacher = args.teacher or args.save_rollout is not None
+    teacher_outside_transport = args.teacher or args.policy_transport_only or args.feedback_carry
+    label_with_teacher = teacher_outside_transport or args.save_rollout is not None
 
-    import robocasa  # noqa: F401
-    import robosuite
-    from robosuite import load_part_controller_config
+    snapshot = None
+    if args.replay_transport_state is not None:
+        from emet.app.wbc_robocasa_snapshot import load_transport_snapshot
 
-    env = robosuite.make(
-        env_name=args.env_name,
-        robots="PandaOmron",
-        controller_configs=load_part_controller_config(default_controller="OSC_POSE"),
-        translucent_robot=False,
-        layout_and_style_ids=[[args.layout, args.style]],
-        has_offscreen_renderer=False,
-        render_camera=None,
-        ignore_done=True,
-        use_camera_obs=False,
-        control_freq=20,
-        obj_groups=args.obj_groups,
-        seed=args.seed,
-    )
+        env, snapshot = load_transport_snapshot(args.replay_transport_state)
+        args.object_body = snapshot["object_body"]
+        args.observe_contact = snapshot.get("observe_contact", args.observe_contact)
+        args.grasp_force_n = snapshot["force_n"]
+        args.transport_base_scale = snapshot["controller"]["_base_speed_scale"]
+    else:
+        import robocasa  # noqa: F401
+        import robosuite
+        from robosuite import load_part_controller_config
+
+        env = robosuite.make(
+            env_name=args.env_name,
+            robots="PandaOmron",
+            controller_configs=load_part_controller_config(default_controller="OSC_POSE"),
+            translucent_robot=False,
+            layout_and_style_ids=[[args.layout, args.style]],
+            has_offscreen_renderer=False,
+            render_camera=None,
+            ignore_done=True,
+            use_camera_obs=False,
+            control_freq=20,
+            obj_groups=args.obj_groups,
+            seed=args.seed,
+        )
+    args.observe_contact = args.observe_contact or args.feedback_carry or args.teacher_slip_monitor == "guard"
     backend = RoboCasaPandaBackend(env, base_backoff=0.45, target_mode="offset", observe_contact=args.observe_contact)
     horizon_s = max(180.0, args.steps * 0.05)
+    if snapshot is not None:
+        horizon_s = snapshot.get("horizon_s", horizon_s)
     wbc = WbcGymEnv(
         backend,
         horizon_s=horizon_s,
@@ -603,13 +726,27 @@ def main(argv: list[str] | None = None) -> int:
     rollout_obs: list[np.ndarray] = []
     rollout_teacher_act: list[np.ndarray] = []
     rollout_requested_act: list[np.ndarray] = []
+    rollout_used_teacher: list[bool] = []
+    rollout_loaded_transport: list[bool] = []
 
-    def action() -> np.ndarray:
-        obs_vec = wbc.encode(backend._observation())
+    carry_guard = None
+    slip_oracle = None
+    rollout_slip: list[tuple[float, float, bool]] = []
+    grasp_in_progress = False
+
+    def action(*, loaded_transport: bool = False) -> np.ndarray:
+        use_teacher = (args.teacher or args.feedback_carry) if loaded_transport else teacher_outside_transport
+        observation = backend._observation()
+        # Wrist F/T changes abruptly when the pads touch the payload. The
+        # dry-pinch actor uses finger feedback during grasp; full observations
+        # remain available to the collision and retention checks.
+        obs_vec = wbc.encode(
+            observation, include_wrist_contact=not grasp_in_progress or args.grasp_wrist_feedback
+        )
         teacher_vec = None
-        if label_with_teacher:
+        if use_teacher or args.save_rollout is not None or args.replay_policy != "both":
             teacher_vec = np.asarray(backend.teacher_action(), dtype=np.float32)
-        if args.teacher:
+        if use_teacher:
             assert teacher_vec is not None
             exec_vec = teacher_vec
         else:
@@ -625,10 +762,29 @@ def main(argv: list[str] | None = None) -> int:
                     .numpy()
                     .astype(np.float32)
                 )
+        if loaded_transport and args.replay_policy != "both":
+            assert teacher_vec is not None
+            base_end = backend.profile.base.action_dim
+            if args.replay_policy == "base":
+                exec_vec[base_end:] = teacher_vec[base_end:]
+            else:
+                exec_vec[:base_end] = teacher_vec[:base_end]
+        slip = (float("nan"), float("nan"), False)
+        if loaded_transport and slip_oracle is not None:
+            slip = slip_oracle.sample()
+        if loaded_transport and carry_guard is not None:
+            oracle_slip = args.teacher_slip_monitor == "guard" and slip[2]
+            if carry_guard.update(observation, oracle_slip=oracle_slip) is not None:
+                exec_vec = exec_vec.copy()
+                exec_vec[:backend.profile.base.action_dim] = 0.0
         if args.save_rollout is not None and teacher_vec is not None:
             rollout_obs.append(obs_vec.copy())
             rollout_teacher_act.append(teacher_vec.copy())
             rollout_requested_act.append(exec_vec.copy())
+            rollout_used_teacher.append(use_teacher)
+            rollout_loaded_transport.append(loaded_transport)
+            if args.teacher_slip_monitor != "off":
+                rollout_slip.append(slip)
         return exec_vec
 
     source_revision = None
@@ -641,19 +797,28 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, subprocess.CalledProcessError):
             pass
 
+    controller = "wbc_policy"
+    if args.feedback_carry:
+        controller = "feedback_carry"
+    elif args.teacher:
+        controller = "privileged_teacher"
+    elif args.policy_transport_only:
+        controller = "wbc_policy_transport_only"
+
     stages: dict[str, Any] = {}
     summary: dict[str, Any] = {
         "source_revision": source_revision,
         "observation_layout_version": OBSERVATION_LAYOUT_VERSION,
         "observe_contact": args.observe_contact,
+        "grasp_actor_wrist_feedback": args.observe_contact and args.grasp_wrist_feedback,
         "stages": stages,
         "env_name": args.env_name,
         "layout": args.layout,
         "style": args.style,
         "obj_groups": args.obj_groups,
         "seed": args.seed,
-        "controller": "privileged_teacher" if args.teacher else "wbc_policy",
-        "checkpoint": None if args.teacher else str(args.checkpoint),
+        "controller": controller,
+        "checkpoint": None if args.teacher or args.feedback_carry else str(args.checkpoint),
         "target_source": "privileged_gt_metadata",
         "teleport_base": bool(args.teleport_base),
         "object_weld": False,
@@ -661,11 +826,101 @@ def main(argv: list[str] | None = None) -> int:
         "failure_stage": "incomplete",
     }
 
+    scenario_fields = ("env_name", "layout", "style", "obj_groups", "seed", "teleport_base")
+
+    def run_transport() -> bool:
+        nonlocal carry_guard, slip_oracle
+        if args.teacher_slip_monitor != "off":
+            slip_oracle = _SlipOracle(
+                env, args.object_body, translation_m=args.slip_translation_m, rotation_rad=args.slip_rotation_rad
+            )
+        if args.feedback_carry or args.teacher_slip_monitor == "guard":
+            carry_guard = _CarryGuard(backend._observation(), force_n=args.grasp_force_n, control_dt=wbc.control_dt)
+        stages["transport"] = _run_base(
+            wbc,
+            backend,
+            env=env,
+            action_source=lambda: action(loaded_transport=True),
+            timeout_s=25.0,
+            label="transport",
+            teleport=False,
+            carried_object=args.object_body,
+            carry_force_n=args.grasp_force_n,
+            carry_guard=carry_guard,
+        )
+        carried, _ = _body_pose(env, args.object_body)
+        carried_left, carried_right = backend.finger_target_forces(_resolve_body(env, args.object_body))
+        print(
+            f"transport_check: object={np.round(carried, 3).tolist()} "
+            f"left_N={carried_left:.2f} right_N={carried_right:.2f}",
+            flush=True,
+        )
+        summary["post_transport_left_N"] = round(float(carried_left), 3)
+        summary["post_transport_right_N"] = round(float(carried_right), 3)
+        transport = stages["transport"]
+        transport["base_speed_scale"] = args.transport_base_scale
+        transport["controller"] = "privileged_teacher" if args.teacher else f"wbc_policy_{args.replay_policy}"
+        final_oracle_slip = False
+        if slip_oracle is not None:
+            _, _, final_oracle_slip = slip_oracle.sample()
+            transport["slip_oracle"] = {
+                "mode": args.teacher_slip_monitor,
+                "translation_threshold_m": slip_oracle.translation_m,
+                "rotation_threshold_rad": slip_oracle.rotation_rad,
+                "first_crossing_step": slip_oracle.first_crossing_step,
+                "peak_translation_m": slip_oracle.peak_translation_m,
+                "peak_rotation_rad": slip_oracle.peak_rotation_rad,
+            }
+        if carry_guard is not None:
+            if args.feedback_carry:
+                transport["controller"] = "feedback_carry"
+            transport["guard"] = {
+                "paused_steps": carry_guard.paused_steps,
+                "peak_wrist_error_m": carry_guard.peak_wrist_error_m,
+                "minimum_measured_finger_force_n": carry_guard.minimum_finger_force_n,
+            }
+            if carry_guard.should_abort:
+                summary["failure_stage"] = "transport"
+                summary["transport_failure"] = carry_guard.reason
+                return False
+        if args.teacher_slip_monitor == "guard" and final_oracle_slip:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "oracle_slip"
+            return False
+        if transport["retention"]["lost_contact"] or min(carried_left, carried_right) < args.grasp_force_n:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "lost_bilateral_contact"
+            print("TRANSPORT FAILED: bilateral target contact was lost", flush=True)
+            return False
+        if not transport["settled"] or transport["terminated"] or transport["truncated"]:
+            summary["failure_stage"] = "transport"
+            summary["transport_failure"] = "base_did_not_settle"
+            print("TRANSPORT FAILED: loaded base did not settle at the destination", flush=True)
+            return False
+
+        return True
+
     try:
-        if not args.teacher:
+        if not args.teacher and not args.feedback_carry:
             trainer, _ = WbcPPO.load(args.checkpoint, pandaomron_sim_profile(), device=args.device)
             policy = trainer.policy
             device = str(trainer.device)
+        if snapshot is not None:
+            from emet.app.wbc_robocasa_snapshot import restore_transport_controller
+
+            restore_transport_controller(backend, wbc, snapshot)
+            for field in scenario_fields:
+                summary.pop(field)
+            summary.update(snapshot.get("scenario", {}))
+            summary["task_success"] = None
+            summary["evaluation_scope"] = "loaded_transport_replay"
+            summary["transport_snapshot"] = str(args.replay_transport_state)
+            summary["model_fingerprint"] = backend.model_fingerprint
+            success = run_transport()
+            summary["transport_success"] = success
+            if success:
+                summary["failure_stage"] = None
+            return 0 if success else 1
         wbc.reset(seed=args.seed)
         lang = env.get_ep_meta().get("lang", "")
         object_pos, _ = _body_pose(env, args.object_body)
@@ -814,6 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
                 if terminated or truncated:
                     break
 
+        grasp_in_progress = True
         backend.set_gripper(True)
         T_hand_start = _body_T(env, "robot0_right_hand")
         _ramp_ee(
@@ -914,6 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
             summary["failure_stage"] = "lift_check"
             print("GRASP FAILED: object was not retained through the lift", flush=True)
             return 1
+        grasp_in_progress = False
 
         # Stage 2: pull out from any overhead cabinet while rising to carry pose.
         forward_xy = np.array([np.cos(base_yaw), np.sin(base_yaw), 0.0], dtype=np.float64)
@@ -1008,36 +1265,26 @@ def main(argv: list[str] | None = None) -> int:
         backend.set_world_base_target(tuple(float(v) for v in place_base_target))
         wbc.hold_base = False
         wbc._observation = backend._observation()
-        stages["transport"] = _run_base(
-            wbc,
-            backend,
-            env=env,
-            action_source=action,
-            timeout_s=25.0,
-            label="transport",
-            teleport=False,
-            carried_object=args.object_body,
-        )
+        if args.save_transport_state is not None:
+            from emet.app.wbc_robocasa_snapshot import save_transport_snapshot
+
+            save_transport_snapshot(
+                args.save_transport_state,
+                backend,
+                wbc,
+                object_body=args.object_body,
+                force_n=args.grasp_force_n,
+                scenario={field: summary[field] for field in scenario_fields},
+            )
+        summary["transport_success"] = run_transport()
+        if not summary["transport_success"]:
+            return 1
         backend.set_base_target(None)
         backend.set_base_speed_scale(1.0)
         backend.hold_ee_in_base_frame(False)
         backend.reanchor_origin()
         wbc.hold_base = True
         wbc._observation = backend._observation()
-
-        carried, _ = _body_pose(env, args.object_body)
-        carried_left, carried_right = backend.finger_target_forces(resolved_object)
-        print(
-            f"transport_check: object={np.round(carried, 3).tolist()} "
-            f"left_N={carried_left:.2f} right_N={carried_right:.2f}",
-            flush=True,
-        )
-        summary["post_transport_left_N"] = round(float(carried_left), 3)
-        summary["post_transport_right_N"] = round(float(carried_right), 3)
-        if carried_left < 0.5 and carried_right < 0.5:
-            summary["failure_stage"] = "transport"
-            print("TRANSPORT FAILED: object slipped out during base transport", flush=True)
-            return 1
 
         # Stage 4: move to preplace, then into place & release.
         T_eef_now = _body_T(env, "gripper0_right_eef")
@@ -1149,12 +1396,16 @@ def main(argv: list[str] | None = None) -> int:
             label="retreat",
         )
 
+        def advance_scoring_hold() -> bool:
+            _, _, terminated, truncated, _ = wbc.step(action())
+            return not (terminated or truncated)
+
+        task_success = native_success_after_settle(
+            env._check_success, lambda: float(env.sim.data.time), advance_scoring_hold
+        )
         final_pos, _ = _body_pose(env, args.object_body)
         displacement = float(np.linalg.norm(final_pos - object_pos))
         placement_error = float(np.linalg.norm(final_pos[:2] - place_xy))
-        task_success = bool(env._check_success()) if hasattr(env, "_check_success") else (
-            displacement > 0.05 and placement_error < 0.25
-        )
         summary.update(
             {
                 "object_final": [round(float(v), 4) for v in final_pos],
@@ -1180,14 +1431,27 @@ def main(argv: list[str] | None = None) -> int:
             args.json_out.write_text(json.dumps(summary, indent=2) + "\n")
         if args.save_rollout is not None and rollout_obs:
             args.save_rollout.parent.mkdir(parents=True, exist_ok=True)
+            slip_fields = {}
+            if rollout_slip:
+                slip_array = np.asarray(rollout_slip)
+                slip_fields = {
+                    "oracle_slip_translation_m": slip_array[:, 0],
+                    "oracle_slip_rotation_rad": slip_array[:, 1],
+                    "oracle_slip": slip_array[:, 2].astype(bool),
+                }
             np.savez_compressed(
                 args.save_rollout,
                 observations=np.stack(rollout_obs, axis=0),
                 teacher_actions=np.stack(rollout_teacher_act, axis=0),
                 requested_actions=np.stack(rollout_requested_act, axis=0),
+                used_teacher=np.asarray(rollout_used_teacher, dtype=bool),
+                loaded_transport=np.asarray(rollout_loaded_transport, dtype=bool),
                 observation_layout_version=np.asarray(OBSERVATION_LAYOUT_VERSION),
                 source_revision=np.asarray(source_revision or ""),
+                transport_replay=np.asarray(snapshot is not None),
+                transport_success=np.asarray([bool(summary.get("transport_success", False))]),
                 task_success=np.asarray([bool(summary.get("task_success", False))]),
+                **slip_fields,
             )
 
 

@@ -194,6 +194,14 @@ def test_layout_encodes_measured_contact_and_gripper_force():
     assert vector[layout.slices["arm.primary.has_gripper_target"]][0] == 1.0
     assert vector[layout.slices["arm.primary.gripper_target"]][0] == pytest.approx(0.5)
 
+    finger_only = layout.encode(with_contact, include_wrist_contact=False)
+    assert finger_only.shape == vector.shape
+    for name in ("has_contact_state", "contact_flag", "contact_wrench"):
+        assert not finger_only[layout.slices[f"arm.primary.{name}"]].any()
+    force_slice = layout.slices["arm.primary.gripper_force"]
+    np.testing.assert_array_equal(finger_only[force_slice], vector[force_slice])
+    np.testing.assert_array_equal(layout.encode(with_contact), vector)
+
     missing = encode_observation(observation, profile, layout=layout)
     assert missing[layout.slices["arm.primary.has_contact_state"]][0] == 0.0
     assert missing[layout.slices["arm.primary.contact_flag"]][0] == 0.0
@@ -489,3 +497,28 @@ def test_ppo_odd_total_steps_are_consumed():
     trainer.train(env, total_steps=3)
     assert trainer.steps_trained == 3
     env.close()
+
+
+@pytest.mark.parametrize(
+    ("options", "changed", "preserved"),
+    [({"base_action_dim": 3}, slice(0, 3), slice(3, 6)),
+     ({"action_slice": slice(2, 4)}, slice(2, 4), [0, 1, 4, 5])],
+)
+def test_channel_pretraining_preserves_other_action_outputs(options, changed, preserved):
+    policy = WbcActorCritic(5, 6, hidden=8)
+    trainer = WbcPPO(policy, WbcPPOConfig(hidden=8), device="cpu")
+    observations = np.random.default_rng(0).normal(size=(16, 5)).astype(np.float32)
+    inputs = torch.from_numpy(observations)
+    with torch.no_grad():
+        before = policy.deterministic_action(inputs).clone()
+    trainer.pretrain(
+        observations,
+        np.full((16, 6), 0.9, dtype=np.float32),
+        epochs=3,
+        batch_size=4,
+        **options,
+    )
+    with torch.no_grad():
+        after = policy.deterministic_action(inputs)
+    assert torch.equal(before[:, preserved], after[:, preserved])
+    assert not torch.equal(before[:, changed], after[:, changed])

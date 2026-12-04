@@ -276,7 +276,8 @@ def test_clamp_world_nav_xyt_inside_robocasa_clip():
 
 @pytest.mark.parametrize("mount_yaw", [0.0, 0.7])
 @pytest.mark.parametrize("joint_yaw", [0.0, np.pi / 2, np.pi, -np.pi / 2])
-def test_planar_drive_uses_joint_axes_after_turning(mount_yaw, joint_yaw):
+@pytest.mark.parametrize("yaw_offset", [0.0, -0.21])
+def test_planar_drive_uses_joint_axes_after_turning(mount_yaw, joint_yaw, yaw_offset):
     """World +X commands stay +X after turns, including rotated scene mounts."""
     import mujoco
 
@@ -287,7 +288,7 @@ def test_planar_drive_uses_joint_axes_after_turning(mount_yaw, joint_yaw):
           <body name="base_root" quat="{np.cos(mount_yaw / 2)} 0 0 {np.sin(mount_yaw / 2)}">
             <joint name="base_x" type="slide" axis="1 0 0"/>
             <joint name="base_y" type="slide" axis="0 1 0"/>
-            <joint name="base_yaw" type="hinge" axis="0 0 1"/>
+            <joint name="base_yaw" type="hinge" axis="0 0 1" pos="{yaw_offset} 0 0"/>
             <geom type="sphere" size="0.1" mass="1"/>
           </body>
         </worldbody>
@@ -304,8 +305,8 @@ def test_planar_drive_uses_joint_axes_after_turning(mount_yaw, joint_yaw):
     server = object.__new__(RobosuiteZmqServer)
     server._mjmodel, server._mjdata = model, data
     yaw = mount_yaw + joint_yaw
-    server._nav_goal_world = np.array([1.0, 0.0, yaw])
-    server._spec = type("Spec", (), {"planar_base_joint_names": ("base_x", "base_y", "base_yaw")})()
+    server._nav_goal_world = np.array([1.0, 0.0, yaw + 0.5])
+    server._spec = type("Spec", (), {"planar_base_joint_names": ("base_x", "base_y", "base_yaw"), "base_link_name": "base_root"})()
     server._nav_kp_xy, server._nav_kp_theta = 1.0, 1.0
     server._nav_v_max, server._nav_w_max = 0.4, 0.5
     server._nav_tol_xy, server._nav_tol_theta = 0.02, 0.02
@@ -314,10 +315,61 @@ def test_planar_drive_uses_joint_axes_after_turning(mount_yaw, joint_yaw):
     server._sim_nav_debug_enabled = lambda: False
     server.get_base_xyt = lambda: np.array([0.0, 0.0, yaw])
     server._step_base_navigation_drive()
+    # Map instantaneous commanded rates back to chassis velocity.
+    jacobian = np.zeros((3, model.nv))
+    mujoco.mj_jacBody(model, data, jacobian, None, model.body("base_root").id)
+    np.testing.assert_allclose(jacobian @ data.ctrl, [0.4, 0.0, 0.0], atol=1e-8)
     before = data.body("base_root").xpos.copy()
     for _ in range(50):
         mujoco.mj_step(model, data)
     mujoco.mj_forward(model, data)
     displacement = data.body("base_root").xpos - before
     assert displacement[0] > 0.02
-    assert abs(displacement[1]) < 1e-8
+    assert abs(displacement[1]) < 0.005
+
+
+def test_observed_session_excludes_scene_metadata_and_rejects_privileged_commands():
+    from emet.robots.panda_omron import PandaOmronBackend
+
+    server = object.__new__(RobosuiteZmqServer)
+    server._observed_only = True
+    server._spec = PandaOmronBackend().get_spec()
+    server._mjmodel = None
+    server._initial_xyt = None
+    server._session_extra = {"scene_model_path": "/private/kitchen.mjb"}
+    server._environment_descriptor = {"kind": "robocasa", "object_category": "can"}
+
+    session = server._build_emet_session(robocasa=True, spawn_floor_map={"private": True})
+    assert session["environment"] == {"kind": "robocasa"}
+    assert "spawn_floor_map" not in session
+    assert "scene_model_path" not in session
+    assert "sim_object_placements" not in session
+    with pytest.raises(ValueError, match="privileged"):
+        server.handle_action({"nav_teleport": True, "xyt": [0, 0, 0]})
+    with pytest.raises(ValueError, match="collision queries"):
+        server.check_base_poses([[0, 0, 0]])
+
+
+@pytest.mark.parametrize("camera", ["mounted", "outside", "missing"])
+def test_observed_camera_must_be_mounted_on_robot(camera):
+    import mujoco
+    from types import SimpleNamespace
+
+    server = object.__new__(RobosuiteZmqServer)
+    server._no_cameras = False
+    server._spec = SimpleNamespace(base_link_name="base", camera_names=[camera])
+    server._mjmodel = mujoco.MjModel.from_xml_string("""
+        <mujoco>
+          <worldbody>
+            <camera name="outside"/>
+            <body name="base">
+              <body name="mast"><camera name="mounted"/></body>
+            </body>
+          </worldbody>
+        </mujoco>
+    """)
+    if camera == "mounted":
+        server._validate_observed_cameras()
+    else:
+        with pytest.raises(ValueError, match="missing or outside"):
+            server._validate_observed_cameras()

@@ -53,6 +53,56 @@ def test_pandaomron_teacher_action_shape_and_bounds():
 
 
 @pytest.mark.sim
+def test_pregrasp_suite_replays_top_down_waypoints_at_low_torso_height():
+    from scipy.spatial.transform import Rotation
+
+    from emet.rl.manipulation.wbc_dagger import WbcSubtask, WbcTaskSuiteEnv, subtasks_from_contract
+
+    task = WbcSubtask("pregrasp", True, False, True, 0.15, 5.0,
+                      torso_range=(0.0, 0.12), arm_goal_mode="pregrasp")
+    suite = WbcTaskSuiteEnv((task,), robot="pandaomron")
+    try:
+        assert subtasks_from_contract(suite.contract()) == (task,)
+        backend = suite.envs[task.name].backend
+        observation = backend.reset(seed=137)
+        arm = observation.arm("right")
+        rotation = Rotation.from_quat(arm.ee_target[3:]).as_matrix()
+        assert rotation[2, 2] < -0.8
+        assert 0.0 <= observation.torso.position[0] <= 0.12
+        assert observation.base_target is None
+        assert not np.allclose(arm.ee_pose, arm.ee_target)
+        assert not backend._posture_blocked()
+        assert backend.reset(seed=137).arm("right").ee_target == arm.ee_target
+    finally:
+        suite.close()
+
+
+@pytest.mark.sim
+def test_pinch_hold_moves_the_fingers_before_reporting_a_settled_reach():
+    backend = PandaOmronWbcBackend(
+        seed=137, base_goal_probability=0.0, torso_range=(0.0, 0.12),
+        arm_goal_mode="pinch_hold",
+    )
+    env = WbcGymEnv(backend, horizon_s=5.0, control_dt=0.05)
+    try:
+        env.reset(seed=137)
+        opened = backend.data.qpos[backend._grip_q].copy()
+        _, _, terminated, _, info = env.step(backend.teacher_action())
+        assert info["goal_ready"] is False
+        assert info["success"] is False and not terminated
+        for _ in range(80):
+            _, _, terminated, truncated, info = env.step(backend.teacher_action())
+            if terminated or truncated:
+                break
+        assert info["goal_ready"] and info["success"] and terminated
+        measured = backend.data.qpos[backend._grip_q]
+        assert np.all(np.abs(measured) < np.abs(opened))
+        np.testing.assert_allclose(measured, backend._grip_command, atol=0.003)
+    finally:
+        env.close()
+
+
+@pytest.mark.sim
 def test_pandaomron_reports_measured_contact_state():
     backend = PandaOmronWbcBackend(seed=0, base_goal_probability=0.0)
     observation = backend.reset(seed=0)
@@ -116,3 +166,26 @@ def test_pandaomron_payload_mass_changes_measured_wrench():
     assert loaded.model.body_mass[loaded._payload_body] == pytest.approx(1e-9)
     assert loaded.model.body_ipos[loaded._payload_body] == pytest.approx((0.0, 0.0, 0.0))
     loaded.close()
+
+
+@pytest.mark.sim
+def test_turn_in_place_teacher_holds_chassis_xy_across_signed_goals():
+    from emet.rl.manipulation.wbc_dagger import WbcSubtask, WbcTaskSuiteEnv, evaluate_suite
+
+    task = WbcSubtask("turn_in_place", False, True, False, 0.0, 8.0, "turn_in_place")
+    env = WbcTaskSuiteEnv((task,), robot="pandaomron")
+    try:
+        headings = []
+        for seed in range(10000, 10012):
+            env.reset(seed=seed, options={"subtask": task.name})
+            backend = env.envs[task.name].backend
+            x, y, yaw = backend._base_pose()
+            tx, ty, tyaw = backend._target_base
+            np.testing.assert_allclose([tx, ty], [x, y])
+            headings.append(np.arctan2(np.sin(tyaw - yaw), np.cos(tyaw - yaw)))
+        assert min(headings) < 0 < max(headings)
+        result = evaluate_suite(env, None, teacher=True, episodes_per_task=12, seed=10000)[task.name]
+        assert result["success_rate"] == 1.0
+        assert result["peak_xy_drift_m"] < 0.04
+    finally:
+        env.close()

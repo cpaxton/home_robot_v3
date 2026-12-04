@@ -80,6 +80,28 @@ def test_find_objects_surfaces_abort_outcome():
     assert by_name["find_objects"].returns_info is True
 
 
+def test_find_objects_exposes_unvalidated_approach_to_planner():
+    class Executor:
+        agent = type("Agent", (), {
+            "_last_nav_plan": {
+                "outcome": "insufficient_floor_coverage",
+                "prospective_goal": False,
+                "approach_sampling": {"unvalidated_approach_xyt": [1.0, 0.0, 0.0]},
+            },
+        })()
+
+        def __call__(self, commands):
+            return False
+
+    tool = next(t for t in get_tools({"executor": Executor(), "robot": None}) if t.name == "find_objects")
+    result = tool.func(text="can")
+    assert not result["ok"]
+    assert result["status"] == "insufficient_floor_coverage"
+    assert "planning only" in result["note"]
+    assert result["navigation"]["prospective_goal"] is False
+    assert result["navigation"]["approach_sampling"]["unvalidated_approach_xyt"] == [1.0, 0.0, 0.0]
+
+
 def test_explore_surfaces_rejected_clearance():
     class FakeVM:
         grid_origin = np.array([2.0, 2.0, 0.0])
@@ -191,3 +213,23 @@ def test_navigation_diagnostics_includes_plan_line():
     out = by_name["navigation_diagnostics"].func()
     assert "Last plan:" in out
     assert "localize=graph" in out
+
+
+def test_scan_reports_validated_turn_rejection():
+    agent = type("Agent", (), {
+        "_last_scan_turn": {"code": "motion_rejected", "data": {"execution_started": False}},
+    })()
+
+    class Executor:
+        _last_exec_ok = False
+
+        def __call__(self, commands):
+            return True
+
+    executor = Executor()
+    executor.agent = agent
+    tool = next(t for t in get_tools({"executor": executor, "robot": None}) if t.name == "scan_environment")
+    outcome = tool.func()
+    assert not outcome.ok
+    assert outcome.status == "motion_rejected"
+    assert outcome.payload["turn"]["data"]["execution_started"] is False

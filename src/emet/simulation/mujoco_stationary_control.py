@@ -34,8 +34,9 @@ from emet.robots.base import RobotSpec
 
 
 def _is_joint_velocity_actuator(model: mujoco.MjModel, aid: int) -> bool:
-    """True for MuJoCo ``<velocity`` joint actuators (``gear[0] == 3``) or legacy ``wheel*`` names."""
-    if abs(float(model.actuator_gear[int(aid), 0]) - 3.0) < 1e-6:
+    """Recognize compiled velocity servos and legacy wheel motors."""
+    bias = model.actuator_biasprm[aid]
+    if model.actuator_biastype[aid] == mujoco.mjtBias.mjBIAS_AFFINE and bias[1] == 0 and bias[2] < 0:
         return True
     nm = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aid) or ""
     return str(nm).startswith("wheel")

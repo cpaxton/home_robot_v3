@@ -131,6 +131,9 @@ _PRIMARY_RW, _PRIMARY_RH = 640, 480
 _SERVO_RW, _SERVO_RH = 320, 240
 
 
+_PANDA_FLOOR_CAMERAS = ("robot0_agentview_left", "robot0_agentview_right", "robot0_eye_in_hand")
+
+
 class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
     """ZMQ server backed by a robosuite environment.
 
@@ -169,6 +172,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         self._reactive_policy_path = policy_path
         self._reactive_controller = None
         self._no_cameras = no_cameras
+        self._observed_only = os.environ.get("EMET_SIM_OBSERVED_ONLY") == "1"
         if not all(np.isfinite(v) and v > 0 for v in (navigation_xy_tolerance, navigation_yaw_tolerance)):
             raise ValueError("Navigation tolerances must be finite and positive")
         max_sim_steps = kwargs.pop("max_sim_steps", None)
@@ -526,6 +530,13 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         self._planar_autoplace_snap_qpos0 = False
         self._planar_autoplace_world_xyt = None
         with self._mj_lock:
+            # The embedded Panda merge preserves fixture and object poses, but
+            # its compiled arm defaults are zero and intersect the gripper.
+            # Check base clearance with the same arm pose used at episode start.
+            if self._uses_robocasa_panda_home():
+                arm = self._spec.arm_chains["right"]
+                for name, position in zip(arm.joint_names, arm.home_arm_q, strict=True):
+                    self._mjdata.joint(name).qpos[0] = position
             mujoco.mj_forward(self._mjmodel, self._mjdata)
             self._molmospaces_autoplace_free_base_after_load()
             self._molmospaces_planar_autoplace_after_load()
@@ -534,6 +545,9 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         self._reassign_robot_geoms_to_dedicated_group()
         self._planar_base_actuator_ids_cache = None
         self._configure_mj_substeps_per_tick()
+
+    def _uses_robocasa_panda_home(self) -> bool:
+        return self._spec.name == "panda_omron" and (self._environment_descriptor or {}).get("kind") == "robocasa"
 
     def _configure_mj_substeps_per_tick(self) -> None:
         """Run several ``mj_step`` calls per server tick so wall-clock pacing matches ``opt.timestep``.
@@ -713,6 +727,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         elif spawn_hint.size < 3:
             cur = self.get_base_xyt()
             spawn_hint = np.array([float(spawn_hint[0]), float(spawn_hint[1]), float(cur[2])], dtype=np.float64)
+        validate_panda_spawn = self._uses_robocasa_panda_home()
         try:
             placed = scene_base_spawn.find_planar_base_xyt(
                 self._mjmodel,
@@ -728,12 +743,17 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 clip_guard_body_names=guard_names,
                 clip_guard_pad_m=guard_pad,
                 robocasa_first_clearance_m=self._spec.planar_spawn_robocasa_first_clearance_m,
+                candidate_is_valid=self._panda_spawn_is_clear_at_idle if validate_panda_spawn else None,
                 spawn_hint_xyt=spawn_hint,
             )
         except Exception as e:
+            if validate_panda_spawn:
+                raise
             logger.warning(f"Robocasa planar autoplace skipped ({e!r}).")
             return
         if placed is None:
+            if validate_panda_spawn:
+                raise RuntimeError("RoboCasa Panda Omron reset could not find a collision-free idle spawn")
             logger.info("Robocasa planar autoplace: no safer (x,y,yaw) found; keeping MJCF default base pose.")
             return
         wx, wy, wt = placed
@@ -759,6 +779,24 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 logger.warning(f"Robocasa planar spawn debug contact report failed: {e!r}")
         # See MolmoSpaces planar autoplace: do not snap slide/hinge qpos into qpos0.
         self._planar_autoplace_snap_qpos0 = True
+
+    def _panda_spawn_is_clear_at_idle(self, model: mujoco.MjModel, candidate: mujoco.MjData) -> bool:
+        """Reject starts where settling furniture or the robot creates contact."""
+        from emet.motion.mujoco_collision import MujocoSceneCollisionChecker
+
+        probe = mujoco.MjData(model)
+        mujoco.mj_copyData(probe, model, candidate)
+        hold = np.zeros(len(self._spec.actuator_names), dtype=np.float64)
+        self._mujoco_stationary.sync_ctrl_and_spec_hold(model, probe, self._spec, hold)
+        checker = MujocoSceneCollisionChecker(model, robot_body=self._spec.base_link_name)
+        if checker.configuration_collides(model, probe):
+            return False
+        for _ in range(round(2.0 / model.opt.timestep) + 8):
+            self._mujoco_stationary.write_ctrl_with_spec_hold(model, probe, self._spec, hold)
+            mujoco.mj_step(model, probe)
+            if checker.configuration_collides(model, probe):
+                return False
+        return True
 
     def _robocasa_freejoint_autoplace_after_load(self) -> None:
         """Reposition freejoint base away from Robocasa clutter (Galaxea R1 / RB-Y1, etc.)."""
@@ -825,6 +863,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         jn = self._planar_base_joint_names()
         if snap is None or jn is None or int(snap.shape[0]) != 3:
             return
+        if getattr(self, "_observed_only", False) or getattr(self, "_nav_turn", False):
+            return
         from emet.simulation.physical_execution import audit_physical_action
 
         audit_physical_action({"stationary_base_pose_hold": True}, source="RobosuiteZmqServer.planar_hold")
@@ -863,6 +903,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         if addrs is None:
             return
         qadr, vadr = addrs
+        if getattr(self, "_observed_only", False):
+            return
         from emet.simulation.physical_execution import audit_physical_action
 
         audit_physical_action({"stationary_base_pose_hold": True}, source="RobosuiteZmqServer.freejoint_hold")
@@ -1037,6 +1079,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         """Whether to instant-snap the base for this ``xyt`` action (else holonomic velocity drive)."""
         # Explicit ``nav_teleport`` (client / ``EMET_SIM_NAV_TELEPORT=1``) always wins so eval
         # explore does not burn 10s waits on planar yaw slews that never finish in time.
+        if getattr(self, "_observed_only", False):
+            return False
         if bool(action.get("nav_teleport", False)):
             return True
         # Without an explicit flag: planar pure-yaw uses velocity actuators (smooth rotate).
@@ -1094,6 +1138,22 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             "capabilities": caps,
             "environment": env,
         }
+        if robot_name == "panda_omron":
+            caps["turn_in_place"] = True
+            caps["navigation_approach_distance_m"] = [0.32, 0.95]
+        if getattr(self, "_observed_only", False):
+            caps["observed_only"] = True
+            if robot_name == "panda_omron":
+                caps["stationary_floor_views"] = list(_PANDA_FLOOR_CAMERAS)
+            session["environment"] = {"kind": env.get("kind", "unknown")}
+            for capability in (
+                "teleport_base", "sim_set_body_pose", "sim_set_joint_qpos",
+                "sim_articulation_state", "kinematic_manip",
+            ):
+                caps[capability] = False
+            if self._initial_xyt is not None:
+                apply_navigation_origin_to_session(session, self._initial_xyt)
+            return session
         if mj_name:
             session["mjcf_model_name"] = mj_name
         if self._scene_source_basename:
@@ -1292,7 +1352,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         try:
             with self._mj_lock:
                 if data is self._mjdata and self._mjmodel is not None and self._planar_base_joint_names() is not None:
-                    mujoco.mj_forward(self._mjmodel, data)
+                    mujoco.mj_kinematics(self._mjmodel, data)
                 xpos = data.body(base_name).xpos
                 xmat = data.body(base_name).xmat.reshape(3, 3)
                 theta = np.arctan2(xmat[1, 0], xmat[0, 0])
@@ -1602,6 +1662,23 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         if cid >= 0:
             return cid
         return -1
+
+    def _validate_observed_cameras(self) -> None:
+        """Require registered robot-mounted cameras for sensor-only operation."""
+        if self._no_cameras or not self._spec.camera_names or self._mjmodel is None:
+            raise ValueError("observed-only operation requires robot-mounted cameras")
+        model = self._mjmodel
+        base = model.body(self._spec.base_link_name).id
+        cameras = list(self._spec.camera_names)
+        if getattr(self._spec, "name", None) == "panda_omron":
+            cameras.extend(_PANDA_FLOOR_CAMERAS)
+        for name in dict.fromkeys(cameras):
+            camera = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
+            body = int(model.cam_bodyid[camera]) if camera >= 0 else 0
+            while body and body != base:
+                body = int(model.body_parentid[body])
+            if body != base:
+                raise ValueError(f"observed-only camera {name!r} is missing or outside the robot")
 
     def _get_camera_K(self, camera_name: str, width: int = 640, height: int = 480):
         """Compute intrinsic matrix from MuJoCo camera fovy."""
@@ -2221,19 +2298,6 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         dx, dy = wx - cx, wy - cy
         dist = float(np.hypot(dx, dy))
         eth = float(np.arctan2(np.sin(wt - ct), np.cos(wt - ct)))
-        if self._sim_nav_debug_enabled() and dist > 1.0:
-            self._nav_drive_debug_ticks += 1
-            if self._nav_drive_debug_ticks % 40 == 1:
-                logger.info(
-                    "[sim_nav] driving dist=%.2fm goal=(%.3f,%.3f) base=(%.3f,%.3f) v_cmd~(%.2f,%.2f)",
-                    dist,
-                    wx,
-                    wy,
-                    cx,
-                    cy,
-                    dx * self._nav_kp_xy,
-                    dy * self._nav_kp_xy,
-                )
         if dist < self._nav_tol_xy and abs(eth) < self._nav_tol_theta:
             self._nav_drive_debug_ticks = 0
             if self._sim_nav_debug_enabled():
@@ -2253,7 +2317,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 v0 = int(vadr)
                 self._mjdata.qvel[v0 : v0 + 6] = 0.0
             elif planar_aids is not None:
-                self._zero_base_free_joint_velocity()
+                if getattr(self, "_nav_turn", False):
+                    self._mjdata.ctrl[list(planar_aids)] = 0.0
+                else:
+                    self._zero_base_free_joint_velocity()
             # Refresh both idle snaps. Free-joint hold otherwise reverts to the spawn
             # pose on the next tick after velocity-drive arrival.
             self._snapshot_stationary_base_freejoint_pose()
@@ -2271,6 +2338,35 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         # yaw is already satisfied leaves the controller commanding nothing forever
         # (dist≈2*tol, eth≈0 → never reaches at_goal).
         wz = float(np.clip(self._nav_kp_theta * eth, -self._nav_w_max, self._nav_w_max))
+        if getattr(self, "_nav_turn", False):
+            from emet.simulation.planar_drive import turn_feedback_twist
+
+            vx, vy, wz = turn_feedback_twist((dx, dy), eth, (self._nav_v_max, self._nav_v_max, self._nav_w_max))
+
+        if self._sim_nav_debug_enabled():
+            self._nav_drive_debug_ticks += 1
+            if self._nav_drive_debug_ticks % 100 == 1:
+                body_id = self._mjmodel.body(self._spec.base_link_name).id
+                measured = np.empty(6)
+                mujoco.mj_objectVelocity(
+                    self._mjmodel, self._mjdata, mujoco.mjtObj.mjOBJ_BODY, body_id, measured, 0
+                )
+                root = self._mjmodel.body_rootid[body_id]
+                contacts = []
+                for contact in self._mjdata.contact:
+                    a, b = int(contact.geom1), int(contact.geom2)
+                    if a < 0 or b < 0:
+                        continue
+                    bodies = self._mjmodel.geom_bodyid[[a, b]]
+                    roots = self._mjmodel.body_rootid[bodies]
+                    if np.count_nonzero(roots == root) != 1:
+                        continue
+                    contacts.append(tuple(self._mjmodel.body(int(body)).name for body in bodies))
+                logger.info(
+                    f"[sim_nav] sim_t={self._mjdata.time:.3f} distance={dist:.3f} yaw_error={eth:.3f} "
+                    f"commanded_twist={(vx, vy, wz)!r} "
+                    f"measured_twist={measured[[3, 4, 2]].tolist()!r} robot_contacts={sorted(set(contacts))!r}"
+                )
 
         if free_addrs is not None:
             _, vadr = free_addrs
@@ -2300,17 +2396,32 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                     axes = np.asarray(self._mjdata.xaxis[jids], dtype=np.float64)
                     M = axes[:2, :2].T
                     v_world = np.array([vx, vy], dtype=np.float64)
+                    az = float(axes[2, 2])
+                    if abs(az) >= 0.2:
+                        qdot_yaw = float(wz) / az
+                    # The yaw joint can be offset from the chassis origin (Omron).
+                    # Subtract its contribution before solving for slide rates.
+                    base_name = getattr(self._spec, "base_link_name", None)
+                    if base_name:
+                        base_id = mujoco.mj_name2id(self._mjmodel, mujoco.mjtObj.mjOBJ_BODY, base_name)
+                        if base_id >= 0:
+                            lever = self._mjdata.xpos[base_id] - self._mjdata.xanchor[jids[2]]
+                            v_world -= qdot_yaw * np.cross(axes[2], lever)[:2]
                     try:
                         v_joint = np.linalg.solve(M, v_world)
                     except np.linalg.LinAlgError:
                         v_joint, *_ = np.linalg.lstsq(M, v_world, rcond=None)
                     qxd, qyd = float(v_joint[0]), float(v_joint[1])
-                    az = float(axes[2, 2])
-                    if abs(az) >= 0.2:
-                        qdot_yaw = float(wz) / az
-            self._mjdata.ctrl[ax] = qxd
-            self._mjdata.ctrl[ay] = qyd
-            self._mjdata.ctrl[aw] = qdot_yaw
+            rates = (qxd, qyd, qdot_yaw)
+            if getattr(self._spec, "name", None) == "panda_omron":
+                from emet.simulation.planar_drive import compensate_planar_stiction
+
+                dofs = self._mjmodel.jnt_dofadr[self._mjmodel.actuator_trnid[list(planar_aids), 0]]
+                gain = np.abs(self._mjmodel.actuator_gainprm[list(planar_aids), 0])
+                friction = self._mjmodel.dof_frictionloss[dofs]
+                bias = np.divide(friction, gain, out=np.zeros(3), where=gain > 1e-6)
+                rates = compensate_planar_stiction(rates, bias)
+            self._mjdata.ctrl[[ax, ay, aw]] = rates
 
     def _step_controlled_physics_once(self) -> None:
         """Apply stationary holds, then navigation control, then one MuJoCo step.
@@ -2346,16 +2457,20 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         return self._contract_navigation_context
 
     def navigation_policy_names(self):
-        return ("exploration", "precision")
+        policies = ("exploration", "precision")
+        return (*policies, "turn_in_place") if self._spec.name == "panda_omron" else policies
 
     def navigation_policy_measurement(self):
         with self._mj_lock:
             base = self._mjdata.body(self._spec.base_link_name)
             upright = float(base.xmat[8])
+            stopped = self._at_goal and self._nav_goal_world is None
+            if stopped and getattr(self, "_nav_turn", False):
+                stopped = self._turn_base_at_rest()
             return {
                 "pose": self.get_base_xyt(),
                 "timestamp": float(self._mjdata.time),
-                "stopped": self._at_goal and self._nav_goal_world is None,
+                "stopped": stopped,
                 "failure": "base posture unsafe" if not np.isfinite(upright) or upright < 0.98 else None,
             }
 
@@ -2369,20 +2484,44 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                 context, self.get_base_xyt(), xy_tolerance=self._nav_tol_xy, yaw_tolerance=self._nav_tol_theta
             )
 
+    def _turn_base_at_rest(self) -> bool:
+        twist = np.empty(6)
+        mujoco.mj_objectVelocity(
+            self._mjmodel, self._mjdata, mujoco.mjtObj.mjOBJ_BODY,
+            self._mjmodel.body(self._spec.base_link_name).id, twist, 0,
+        )
+        return bool(np.linalg.norm(twist[3:5]) < 0.01 and abs(twist[2]) < 0.03)
+
     def cancel_navigation_command(self):
         with self._mj_lock:
             if self._mjdata is None:
                 return False
+            turn = getattr(self, "_nav_turn", False)
             self._nav_goal_world = None
             self._nav_yaw_slew = None
-            self._zero_base_free_joint_velocity()
-            self._snapshot_stationary_base_freejoint_pose()
-            self._snapshot_stationary_planar_base_qpos()
             self._at_goal = False
-            return True
+            if not turn:
+                self._zero_base_free_joint_velocity()
+                self._snapshot_stationary_base_freejoint_pose()
+                self._snapshot_stationary_planar_base_qpos()
+                return True
+            aids = self._planar_base_velocity_actuator_ids()
+            if aids is None:
+                return False
+            self._mjdata.ctrl[list(aids)] = 0.0
+            requested_at = float(self._mjdata.time)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self._mj_lock:
+                if self._mjdata.time > requested_at and self._turn_base_at_rest():
+                    return True
+            time.sleep(0.02)
+        return False
 
     def check_base_poses(self, poses):
         """Check current-scene geometry on private data without moving the robot."""
+        if getattr(self, "_observed_only", False):
+            raise ValueError("simulator collision queries are disabled")
         from emet.simulation.teleport_collision import teleport_endpoint_contacts
 
         poses = np.asarray(poses, dtype=float)
@@ -2401,6 +2540,16 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             }
 
     def handle_action(self, action: dict[str, Any]):
+        if getattr(self, "_observed_only", False) and (
+            action.get("nav_teleport") or any(key in action for key in (
+                EMET_ACTION_MUJOCO_GROUND_TRUTH_KEY,
+                EMET_ACTION_SIM_SET_BODY_POSE_KEY,
+                EMET_ACTION_SIM_SET_JOINT_QPOS_KEY,
+                EMET_ACTION_SIM_ATTACH_BODY_KEY,
+                EMET_ACTION_SIM_DETACH_BODY_KEY,
+            ))
+        ):
+            raise ValueError("privileged simulator action is disabled")
         from emet.simulation.physical_execution import audit_physical_action
 
         audit_physical_action(
@@ -2575,9 +2724,18 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         init = np.zeros(3, dtype=np.float64)
                     wx, wy, wt, nav_meta = self._resolve_nav_goal_world_xyt(action, raw, init)
                     self._nav_yaw_slew = None
-                    nav_teleport = self._resolve_nav_teleport(action, raw)
+                    self._nav_turn = action.get("nav_policy") == "turn_in_place"
+                    if self._nav_turn:
+                        anchor = self.get_base_xyt()[:2]
+                        if np.linalg.norm(anchor - [wx, wy]) > 0.01:
+                            raise ValueError("turn start no longer matches the validated pose")
+                        wx, wy = map(float, anchor)
+                    nav_teleport = not self._nav_turn and self._resolve_nav_teleport(action, raw)
                     pure_yaw_planar = (
-                        self._is_pure_yaw_relative(action, raw) and self._planar_base_joint_names() is not None
+                        not self._nav_turn
+                        and not getattr(self, "_observed_only", False)
+                        and self._is_pure_yaw_relative(action, raw)
+                        and self._planar_base_joint_names() is not None
                     )
                     self._contract_navigation_context = {
                         "resolved_goal": [float(wx), float(wy), float(wt)],
@@ -2586,6 +2744,10 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         if nav_teleport
                         else ("yaw_slew" if pure_yaw_planar else "velocity_drive"),
                     }
+                    if self._nav_turn:
+                        self._contract_navigation_context.update(
+                            turn_anchor_xy=[wx, wy], motion_mode="turn_in_place",
+                        )
                     if pure_yaw_planar and not nav_teleport:
                         self._nav_goal_world = None
                         self._zero_base_free_joint_velocity()
@@ -2713,7 +2875,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             "step": self._last_step,
             "at_goal": self._at_goal,
             "is_simulation": True,
-            "sim_base_pose_query": True,
+            "sim_base_pose_query": not getattr(self, "_observed_only", False),
             "lidar_points": None,
             "lidar_timestamp": None,
             EMET_ZMQ_ROBOT_ID_KEY: self._spec.name,
@@ -2731,6 +2893,27 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
         # Extra cameras use the shared EGL renderer; after --steps the sim thread may have stopped
         # and the GL context can be invalid — skip optional views to avoid eglMakeCurrent failures.
         allow_extra_cams = bool(getattr(self, "_running", True))
+        if (
+            allow_extra_cams and getattr(self, "_observed_only", False)
+            and self._spec.name == "panda_omron"
+        ):
+            index = getattr(self, "_floor_camera_index", 0)
+            name = _PANDA_FLOOR_CAMERAS[index]
+            self._floor_camera_index = (index + 1) % len(_PANDA_FLOOR_CAMERAS)
+            try:
+                rgb_floor, depth_floor, k_floor = self._primary_rgb_and_depth(name)
+                capture = self._camera_render_states[name]
+                pose = self.get_base_pose(data=capture)
+                message["stationary_floor_view"] = {
+                    "camera": name, "image_sim_time": float(capture.time),
+                    "rgb": compression.to_jpg(rgb_floor),
+                    "depth": compression.to_jp2((depth_floor * 1000).astype(np.uint16)),
+                    "camera_K": k_floor, "camera_pose": self._camera_pose_world(name, data=capture),
+                    "gps": pose[:2], "compass": pose[2:],
+                    "joint": self.get_joint_state(data=capture)[0], "is_simulation": True,
+                }
+            except Exception as exc:
+                logger.debug(f"Stationary floor camera {name!r} failed: {exc}")
         right_name = self._stereo_right_camera_name()
         if right_name is not None and allow_extra_cams:
             try:
@@ -2828,7 +3011,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             "is_homed": True,
             "is_runstopped": False,
             "is_simulation": True,
-            "sim_base_pose_query": True,
+            "sim_base_pose_query": not getattr(self, "_observed_only", False),
             "step": self._last_step,
             EMET_ZMQ_SIM_TIME_RATIO_KEY: self._physics_fps_counter.sim_to_real_ratio,
             EMET_ZMQ_ROBOT_ID_KEY: self._spec.name,
@@ -2930,12 +3113,14 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
             self._ctrl_debug_emit_apply_logs = True
             logger.info("[mujoco_ctrl_debug] headless _sim_loop: apply logging enabled")
         try:
+            period = 1.0 / self.simulation_rate
             while self._running:
+                started = time.monotonic()
                 self._step_physics_tick()
                 if self._max_sim_steps is not None and self._physics_steps_executed >= self._max_sim_steps:
                     logger.info(f"MuJoCo step limit reached (--steps {self._max_sim_steps}); stopping simulation loop.")
                     break
-                time.sleep(1 / self.simulation_rate)
+                time.sleep(max(0.0, period - (time.monotonic() - started)))
         except Exception as exc:
             self._physics_error = exc
             raise
@@ -3001,6 +3186,8 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
     ) -> None:
         self._configure_offscreen_gl(use_glx=use_glx)
         self._load_model()
+        if self._observed_only:
+            self._validate_observed_cameras()
         self._running = True
         pl_debug = robosuite_post_load_debug_enabled(self._debug_molmospaces_spawn)
         if self._mjmodel is not None and self._mjdata is not None:
@@ -3026,7 +3213,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                         "mj_resetDataKeyframe would reset iTHOR articulated props).",
                         self._spec.name,
                     )
-                else:
+                elif not self._uses_robocasa_panda_home():
                     home_applied = apply_home_keyframe_preserving_base(
                         self._mjmodel,
                         self._mjdata,
@@ -3141,7 +3328,7 @@ class RobosuiteZmqServer(ReactiveSimMixin, BaseZmqServer):
                     logger.info(f"[robosuite_load] post-stabilize 24-step probe max|qvel|={mx:.4f}")
         self._nav_goal_world = None
         self._at_goal = True
-        spawn_floor_map = self._compute_robocasa_spawn_floor_map() if robocasa else None
+        spawn_floor_map = self._compute_robocasa_spawn_floor_map() if robocasa and not self._observed_only else None
         self._nav_world_clip_rect = None
         if spawn_floor_map is not None:
             eroded = spawn_floor_map.get("clip_eroded_xy")

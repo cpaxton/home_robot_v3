@@ -18,6 +18,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -222,7 +223,9 @@ def hard_cases_from_failure_records(
         target_q = _ordered_arm_q(record_joints, target, names)
         if initial_q is None or target_q is None or initial_q == target_q:
             continue
-        key = initial_q
+        height = attempt.get("torso_height_m")
+        torso = {"torso_height_m": float(height)} if isinstance(height, (int, float)) and isfinite(height) else {}
+        key = initial_q + tuple(torso.values())
         if key in seen:
             continue
         seen.add(key)
@@ -261,7 +264,8 @@ def hard_cases_from_failure_records(
                 )
                 if context.get(key) is not None
             }
-            | ({} if op is None else {"op": op}),
+            | ({} if op is None else {"op": op})
+            | torso,
         )
         cases.append(case)
         if len(cases) >= max_cases:

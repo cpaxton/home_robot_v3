@@ -303,3 +303,39 @@ def test_floor_observation_rejects_invalid_tilt_before_motion(tilt_rad):
     out = look.observe_floor(SimpleNamespace(), tilt_rad=tilt_rad)
     assert not out["ok"] and out["status"] == "invalid_head_tilt"
     assert out["observation"]["head_inspection_bounds_rad"]["tilt"] == [-1.4, -0.7]
+
+
+@pytest.mark.parametrize("drift", [0.0, 0.05])
+def test_mounted_floor_capture_fuses_fresh_rgbd_only_when_stationary(drift):
+    camera_pose = np.eye(4)
+    camera_pose[2, 3] = -1.0
+    obs = SimpleNamespace(
+        rgb=np.zeros((10, 10, 3)), depth=np.ones((10, 10)),
+        camera_K=np.array([[10, 0, 5], [0, 10, 5], [0, 0, 1]]),
+        camera_pose=camera_pose, gps=np.array([drift, 0.0]), compass=np.zeros(1),
+    )
+    views = iter([("side", 1, obs), ("side", 2, obs)])
+    robot = SimpleNamespace(
+        get_emet_session=lambda: {"capabilities": {"stationary_floor_views": ["side"]}},
+        get_stationary_floor_view=lambda: next(views),
+        get_base_pose=lambda: np.zeros(3),
+    )
+    detail = {
+        "reason": "unobserved_footprint", "unknown_footprint_cells": 1,
+        "unknown_cell_offsets_frame": "world_xy_from_checked_pose",
+        "unknown_cell_offsets_m": [[0, 0]],
+    }
+    update = Mock(side_effect=lambda **kwargs: detail.update(reason="valid", unknown_footprint_cells=0))
+    agent = SimpleNamespace(
+        robot=robot, update=update,
+        space=SimpleNamespace(is_valid=lambda pose: detail["reason"] == "valid", last_validity=detail),
+        _last_nav_plan={"footprint": {"checked_pose": [0, 0, 0]}},
+    )
+    result = look.inspect_floor(agent, target_blocker=True)
+    if drift:
+        assert result["status"] == "stationary_capture_base_moved"
+        update.assert_not_called()
+    else:
+        assert result["status"] == "checked_pose_valid_replan_required"
+        assert result["observation"]["views"] == [{"camera": "side", "image_sim_time": 2}]
+        update.assert_called_once_with(full_perception=False, observation=obs)

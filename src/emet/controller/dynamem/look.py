@@ -32,9 +32,19 @@ from emet.visualization.null_visualizer import visualizer_is_enabled
 logger = Logger(__name__)
 
 
+def _mounted_floor_capture(robot):
+    method = getattr(robot, "get_stationary_floor_view", None)
+    getter = getattr(robot, "get_emet_session", None)
+    session = getter() if callable(getter) else None
+    caps = session.get("capabilities") if isinstance(session, dict) else None
+    return method if callable(method) and isinstance(caps, dict) and caps.get("stationary_floor_views") else None
+
+
 def supports_floor_observation(agent) -> bool:
     """Advertise the shared tool only for adapters with its measured-view contract."""
     robot = getattr(agent, "robot", None)
+    if _mounted_floor_capture(robot) is not None:
+        return True
     spec = getattr(robot, "_spec", None)
     if spec is not None and getattr(spec, "look_joint_names", None) is None:
         return False
@@ -79,6 +89,82 @@ def floor_head_bounds(robot):
     return pan, tilt
 
 
+def _observe_mounted_floor(agent, capture, max_observations, *, camera_name=None, checked_pose=None):
+    from emet.memory.graph_eqa.agentic.views import CapturedView, target_in_view
+
+    if type(max_observations) is not int or not 1 <= max_observations <= 2:
+        return {"ok": False, "status": "invalid_floor_observation_budget"}
+    plan = getattr(agent, "_last_nav_plan", None) or {}
+    pose = plan.get("footprint", {}).get("checked_pose")
+    if pose is None:
+        pose = plan.get("approach_sampling", {}).get("unvalidated_approach_xyt")
+    if checked_pose is not None:
+        pose = checked_pose
+    before = _rejected_footprint_status(agent, pose)
+    if before is None:
+        return {"ok": False, "status": "missing_rejected_footprint"}
+    after = before
+    views = []
+    if before["reason"] == "unobserved_footprint":
+        initial = _relative_motion_start(agent)
+        latest = capture()
+        stamp = latest[1] if latest else -float("inf")
+        deadline = time.monotonic() + 3.0
+        while initial is not None and len(views) < max_observations and time.monotonic() < deadline:
+            frame = capture()
+            if frame is None or frame[1] <= stamp:
+                time.sleep(0.05)
+                continue
+            camera, stamp, obs = frame
+            if camera_name is not None and camera != camera_name:
+                continue
+            if obs.depth is None or obs.camera_K is None or obs.camera_pose is None:
+                continue
+            current = _relative_motion_start(agent)
+            measured = np.r_[obs.gps, obs.compass]
+            if current is None or measured.shape != (3,) or not np.isfinite(measured).all():
+                break
+            stable = True
+            for sample in (current, measured):
+                delta = sample - initial
+                stable &= np.linalg.norm(delta[:2]) <= 0.02 and abs(np.arctan2(np.sin(delta[2]), np.cos(delta[2]))) <= 0.03
+            if not stable:
+                return {"ok": False, "status": "stationary_capture_base_moved", "views": views}
+            detail = agent.space.last_validity
+            if detail.get("unknown_cell_offsets_frame") != "world_xy_from_checked_pose":
+                break
+            view = CapturedView(0, 0, obs.rgb, obs.camera_pose, obs.camera_K)
+            offsets = detail.get("unknown_cell_offsets_m", [])
+            if not any(target_in_view(view, [pose[0] + dx, pose[1] + dy, 0.0]).get("target_in_frame")
+                       for dx, dy in offsets):
+                continue
+            agent.update(full_perception=False, observation=obs)
+            after = _rejected_footprint_status(agent, pose)
+            views.append({"camera": camera, "image_sim_time": stamp})
+            if after is None or after["reason"] != "unobserved_footprint":
+                break
+
+    status = "floor_target_unobservable"
+    if after and after["pose_valid"]:
+        status = "checked_pose_valid_replan_required"
+    elif after and after["reason"] in {"occupied_footprint", "obstacle"}:
+        status = "checked_pose_still_occupied"
+    if views and after and after["reason"] == "unobserved_footprint":
+        old_count, new_count = before["unknown_cells"], after["unknown_cells"]
+        status = (
+            "unknown_footprint_reduced"
+            if isinstance(old_count, int) and isinstance(new_count, int) and new_count < old_count
+            else "unknown_footprint_not_reduced"
+        )
+    return {
+        "ok": bool(views or (after and after["pose_valid"])), "status": status,
+        "observation": {
+            "checked_pose": pose, "footprint_before": before, "footprint_after": after,
+            "views": views, "replan_required": True,
+        },
+    }
+
+
 def observe_blocked_floor(agent, *, max_observations: int = 2) -> dict:
     """At most two bounded head captures aimed at one currently unknown cell.
 
@@ -87,6 +173,9 @@ def observe_blocked_floor(agent, *, max_observations: int = 2) -> dict:
     """
     from emet.memory.graph_eqa.agentic.views import CapturedView, target_in_view
 
+    mounted_capture = _mounted_floor_capture(agent.robot)
+    if mounted_capture is not None:
+        return _observe_mounted_floor(agent, mounted_capture, max_observations)
     if not supports_floor_observation(agent):
         return {"ok": False, "status": "unsupported_head_observation"}
     bounds = floor_head_bounds(agent.robot)
@@ -94,6 +183,8 @@ def observe_blocked_floor(agent, *, max_observations: int = 2) -> dict:
         return {"ok": False, "status": "floor_gaze_unavailable"}
     plan = getattr(agent, "_last_nav_plan", None) or {}
     pose = plan.get("footprint", {}).get("checked_pose")
+    if pose is None:
+        pose = plan.get("approach_sampling", {}).get("unvalidated_approach_xyt")
     checked = _rejected_footprint_status(agent, pose)
     if checked is None:
         return {"ok": False, "status": "missing_rejected_footprint"}
@@ -186,7 +277,7 @@ def inspect_floor(agent, **options):
     """Agent-facing inspection: retain floor evidence, then restore task gaze."""
     robot = getattr(agent, "robot", None)
     getter = getattr(robot, "get_pan_tilt", None)
-    if not callable(getter):
+    if not callable(getter) or (options.get("target_blocker") and _mounted_floor_capture(robot) is not None):
         return observe_floor(agent, **options)
     out = {"ok": False}
     try:
@@ -255,7 +346,7 @@ def observe_floor(
         return _observe_floor(
             agent, pan_rad=pan_rad, tilt_rad=tilt_rad, target_blocker=target_blocker, max_observations=max_observations
         )
-    except (ConnectionError, TimeoutError, RuntimeError) as exc:
+    except (ConnectionError, TimeoutError, RuntimeError, ValueError) as exc:
         return {"ok": False, "status": "head_observation_failed", "reason": str(exc)}
 
 
@@ -574,6 +665,13 @@ def maybe_save_rerun_recording(self) -> None:
 
 
 def rotate_in_place(self, *, n_steps: int | None = None):
+    from emet.controller.dynamem.relative_motion import execute_relative_motion, motion_capabilities, supports_relative_motion
+
+    self._last_scan_turn = None
+    caps = motion_capabilities(self)
+    if caps.get("observed_only") and (not supports_relative_motion(self) or not caps.get("turn_in_place")):
+        self._last_scan_turn = {"code": "validated_motion_unavailable", "data": {"execution_started": False}}
+        return False
     self.announce_action("Looking around: rotating in place")
     nav_timeout = self._find_phase_nav_timeout()
     self.maybe_save_rerun_recording()
@@ -616,15 +714,26 @@ def rotate_in_place(self, *, n_steps: int | None = None):
         logger.info(f"rotate_in_place: {n_steps} views around 360°, {extra}× relative {np.rad2deg(spacing):.1f}° yaw")
     for step_i, yaw in enumerate(yaws):
         self.announce_motion_progress(f"Looking around: scan step {step_i + 2}/{n_steps}")
-        moved = self.robot.move_base_to(
-            [0.0, 0.0, float(yaw)],
-            relative=True,
-            blocking=True,
-            timeout=nav_timeout,
-        )
-        if moved is False or moved is None:
-            raise RuntimeError("Mapping scan turn failed; refusing to count the unchanged view as a new heading")
+        if supports_relative_motion(self):
+            self._last_scan_turn = execute_relative_motion(self, "rotate_base", float(np.rad2deg(yaw)))
+            if self._last_scan_turn.get("code") != "ok":
+                return False
+        else:
+            moved = self.robot.move_base_to(
+                [0.0, 0.0, float(yaw)], relative=True, blocking=True, timeout=nav_timeout,
+            )
+            if moved is False or moved is None:
+                raise RuntimeError("Mapping scan turn failed; refusing to count the unchanged view as a new heading")
+        sequence = getattr(self.robot, "_seq_id", None)
         wait_post_motion_obs(self.robot, nav_timeout)
+        if caps.get("observed_only") and (
+            not isinstance(sequence, int) or getattr(self.robot, "_seq_id", sequence) <= sequence
+        ):
+            self._last_scan_turn = {
+                "code": "stale_navigation_observation",
+                "data": {"execution_started": True, "turn": self._last_scan_turn},
+            }
+            return False
         _capture()
         if step_i in (2, 6):
             self.announce_action(f"Looking around: scan step {step_i + 2}/{n_steps}")

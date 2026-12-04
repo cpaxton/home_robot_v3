@@ -42,6 +42,7 @@ from emet.controller.manipulation.wbc_profiles import (
 from emet.rl.manipulation.models import set_wbc_payload
 from emet.rl.manipulation.wbc_contact import ContactReading, MuJoCoContactSensor
 from emet.rl.manipulation.wbc_env import WbcPerturbation
+from emet.simulation.planar_drive import compensate_planar_stiction, turn_feedback_twist
 
 _BASE_JOINTS = (
     "mobilebase0_joint_mobile_forward",
@@ -55,6 +56,8 @@ _BASE_ACTUATORS = (
 )
 _TORSO_JOINT = "mobilebase0_joint_torso_height"
 _TORSO_ACTUATOR = "mobilebase0_actuator_torso_height"
+
+
 _ARM_JOINTS = tuple(f"robot0_joint{i}" for i in range(1, 8))
 _ARM_ACTUATORS = tuple(f"robot0_torq_j{i}" for i in range(1, 8))
 _GRIPPER_JOINTS = ("gripper0_finger_joint1", "gripper0_finger_joint2")
@@ -90,6 +93,7 @@ class PandaOmronWbcBackend:
         base_goal_probability: float = 0.5,
         base_goal_mode: str = "forward",
         torso_range: tuple[float, float] | None = None,
+        arm_goal_mode: str = "joint",
     ) -> None:
         self.profile = profile or pandaomron_sim_profile()
         if self.profile.meta("robot") != "pandaomron":
@@ -110,12 +114,17 @@ class PandaOmronWbcBackend:
             raise ValueError("target_range must be positive when arm goals are enabled")
         if not 0 <= arm_goal_probability <= 1 or not 0 <= base_goal_probability <= 1:
             raise ValueError("goal probabilities must be in [0, 1]")
-        if base_goal_mode not in {"forward", "any"}:
-            raise ValueError("base_goal_mode must be forward or any")
+        if base_goal_mode not in {"forward", "any", "turn_in_place"}:
+            raise ValueError("base_goal_mode must be forward, any, or turn_in_place")
+        if arm_goal_mode not in {"joint", "pregrasp", "pinch_hold"}:
+            raise ValueError("arm_goal_mode must be joint, pregrasp, or pinch_hold")
+        if arm_goal_mode != "joint" and (base_goal_probability or arm_goal_probability != 1.0):
+            raise ValueError(f"{arm_goal_mode} requires a stationary base and an arm goal")
 
         self.control_dt = float(control_dt)
         self.target_range = float(target_range)
         self.arm_goal_probability = float(arm_goal_probability)
+        self.arm_goal_mode = arm_goal_mode
         self.base_goal_probability = float(base_goal_probability)
         self.base_goal_mode = base_goal_mode
         self.torso_range = None if torso_range is None else (float(torso_range[0]), float(torso_range[1]))
@@ -221,13 +230,30 @@ class PandaOmronWbcBackend:
         self._target_ee = None
         self._target_ee_local = None
         if self.rng.random() < self.arm_goal_probability:
-            self._target_q, target_ee = self._sample_arm_target(self._target_base)
+            if self.arm_goal_mode != "joint":
+                self._target_q, target_ee = self._sample_pregrasp_target()
+                self._joint_command = self.data.qpos[self._arm_q].copy()
+            else:
+                self._target_q, target_ee = self._sample_arm_target(self._target_base)
             anchor = self._target_base if self._target_base is not None else self._base_pose()
             self._target_ee_local = self._pose_in_base_frame(target_ee, anchor)
             self._target_ee = target_ee
         self._teacher_phase = "base" if self._target_base is not None else "arm"
         self._elapsed = 0.0
+        if self.arm_goal_mode == "pinch_hold":
+            self._pinch_open = float(self.rng.uniform(0.032, 0.04))
+            self._pinch_closed = float(self.rng.uniform(0.008, 0.030))
+            self._pinch_duration = float(self.rng.uniform(0.25, 0.85))
+            self._grip_command[:] = self._pinch_command(0.0)
+            self.data.qpos[self._grip_q] = self._grip_command
+            self.data.ctrl[self._grip_act] = self._grip_command
+            mujoco.mj_forward(self.model, self.data)
         return self._observation()
+
+    def _pinch_command(self, elapsed: float) -> tuple[float, float]:
+        progress = min(1.0, elapsed / self._pinch_duration)
+        aperture = self._pinch_open + progress * (self._pinch_closed - self._pinch_open)
+        return aperture, -aperture
 
     def step(self, command: ServoCommand, dt: float) -> tuple[WbcObservation, bool, dict[str, Any]]:
         if not np.isfinite(float(dt)) or abs(float(dt) - self.control_dt) > 1e-9:
@@ -248,9 +274,20 @@ class PandaOmronWbcBackend:
             np.asarray(command.base_velocity, dtype=np.float64), -self._base_limits, self._base_limits
         )
         self._base_command += np.clip(desired_base - self._base_command, -self._base_step, self._base_step)
-        self.data.ctrl[self._base_act] = self._base_command
-        if "right" in command.grippers:
-            values = np.asarray(command.grippers["right"].values, dtype=np.float64)
+        base_ctrl = self._base_command
+        if self.base_goal_mode == "turn_in_place":
+            jacobian = self._chassis_twist_jacobian()
+            rates = np.linalg.solve(jacobian, self._base_command)
+            gain = np.abs(self.model.actuator_gainprm[self._base_act, 0])
+            friction = self.model.dof_frictionloss[self._base_v]
+            bias = np.divide(friction, gain, out=np.zeros(3), where=gain > 1e-6)
+            base_ctrl = compensate_planar_stiction(rates, bias)
+        self.data.ctrl[self._base_act] = base_ctrl
+        grip = command.grippers.get("right")
+        pinch = self.arm_goal_mode == "pinch_hold"
+        if grip is not None or pinch:
+            requested = self._pinch_command(self._elapsed + self.control_dt) if pinch else grip.values
+            values = np.asarray(requested, dtype=np.float64)
             if values.shape != (2,) or not np.isfinite(values).all():
                 raise ValueError("PandaOmron gripper command must contain two finite values")
             desired = np.asarray([np.clip(values[0], *self._grip_limits[0]), np.clip(values[1], *self._grip_limits[1])])
@@ -272,6 +309,7 @@ class PandaOmronWbcBackend:
                 **contact.to_info(),
                 "collision_measured": True,
                 "contact_state_available": True,
+                "goal_ready": not pinch or self._elapsed >= self._pinch_duration,
                 "wheel_lift": False,
                 "invalid_physics": terminated,
                 "elapsed_s": self._elapsed,
@@ -319,6 +357,8 @@ class PandaOmronWbcBackend:
                 else:
                     wz = float(np.sign(yaw_error) * min(self._base_limits[2], max(0.3, 2.0 * abs(yaw_error))))
                 base_command = np.array([vx, vy, wz])
+                if self.base_goal_mode == "turn_in_place":
+                    base_command = turn_feedback_twist((forward, lateral), yaw_error, self._base_limits)
         else:
             base_command = np.zeros(3)
         bias = np.asarray(self.data.qfrc_bias[self._arm_v], dtype=np.float64)
@@ -343,7 +383,10 @@ class PandaOmronWbcBackend:
                 ArmAction(
                     name="right",
                     joint_torques=tuple(float(v) for v in torque),
-                    gripper=GripperCommand(values=self._teacher_gripper),
+                    gripper=GripperCommand(
+                        values=self._pinch_command(self._elapsed + self.control_dt)
+                        if self.arm_goal_mode == "pinch_hold" else self._teacher_gripper
+                    ),
                 ),
             ),
         )
@@ -370,6 +413,12 @@ class PandaOmronWbcBackend:
         self._target_ee_local = None
         self._teacher_phase = "arm"
         self._target_torso = float(self.data.qpos[self._torso_q])
+        torso = (getattr(case, "scene", None) or {}).get("torso_height_m")
+        if isinstance(torso, (int, float)) and np.isfinite(torso):
+            limits = self.profile.torso.joints[0].position_limit
+            self._target_torso = float(np.clip(torso, *limits))
+            self.data.qpos[self._torso_q] = self._target_torso
+            self.data.qvel[self._torso_v] = 0.0
         self.data.qpos[self._arm_q] = target
         mujoco.mj_forward(self.model, self.data)
         self._target_ee = _pose7(self.data.xpos[self._ee_body], self.data.xmat[self._ee_body])
@@ -381,6 +430,13 @@ class PandaOmronWbcBackend:
 
     def close(self) -> None:
         return None
+
+    def _chassis_twist_jacobian(self) -> np.ndarray:
+        linear = np.zeros((3, self.model.nv))
+        angular = np.zeros_like(linear)
+        mujoco.mj_jacBody(self.model, self.data, linear, angular, self._base_body)
+        rotation = self.data.xmat[self._base_body].reshape(3, 3)
+        return np.vstack((rotation[:, :2].T @ linear, angular[2]))[:, self._base_v]
 
     def _base_pose(self) -> tuple[float, float, float]:
         rotation = self.data.xmat[self._base_body].reshape(3, 3)
@@ -450,10 +506,47 @@ class PandaOmronWbcBackend:
             self.data.qpos[self._arm_q] = q0
             mujoco.mj_forward(self.model, self.data)
 
+    def _sample_pregrasp_target(self) -> tuple[np.ndarray, tuple[float, ...]]:
+        """Sample top-down wrist poses and intermediate starts along the reach."""
+        from emet.motion.mujoco_arm_ik import solve_pose_ik
+
+        pinch = self.arm_goal_mode == "pinch_hold"
+        height_range = (0.99, 1.25) if pinch else (1.03, 1.48)
+        for _ in range(40):
+            position = self.rng.uniform([0.18, -0.24, height_range[0]], [0.60, 0.24, height_range[1]])
+            yaw, pitch, roll = self.rng.uniform([-1.3, -0.4, -0.25], [1.3, 0.4, 0.25])
+            rotation = Rotation.from_euler("ZYX", [yaw, pitch, np.pi + roll]).as_matrix()
+            self.data.qpos[self._arm_q] = _READY_Q
+            ik = solve_pose_ik(
+                self.model, self.data, ee_body=_EE_BODY, joint_names=_ARM_JOINTS,
+                target_pos=position, target_rotation=rotation, max_iters=48,
+            )
+            if not ik.success:
+                continue
+            target = self.data.qpos[self._arm_q].copy()
+            pose = _pose7(self.data.xpos[self._ee_body], self.data.xmat[self._ee_body])
+            if pinch:
+                fraction = self.rng.uniform(0.80, 1.00)
+            else:
+                fraction = 0.0 if self.rng.random() < 0.2 else self.rng.uniform(0.45, 1.0)
+            start = _READY_Q + fraction * (target - _READY_Q)
+            start = np.clip(start + self.rng.uniform(-0.045, 0.045, 7), self._arm_low, self._arm_high)
+            for fraction in np.linspace(1.0, 0.0, 9):
+                self.data.qpos[self._arm_q] = start + fraction * (target - start)
+                mujoco.mj_forward(self.model, self.data)
+                if self._posture_blocked():
+                    break
+            else:
+                return target, pose
+        raise RuntimeError("could not sample a collision-free Panda pregrasp path")
+
     def _sample_base_target(self) -> tuple[float, float, float] | None:
         if self.rng.random() >= self.base_goal_probability:
             return None
         x, y, yaw = self._base_pose()
+        if self.base_goal_mode == "turn_in_place":
+            angle = self.rng.uniform(np.pi / 12, np.pi / 2)
+            return x, y, _wrap(yaw + float(self.rng.choice((-1, 1))) * angle)
         if self.base_goal_mode == "forward":
             distance = float(self.rng.uniform(0.05, 0.15))
             bearing = float(self.rng.uniform(-0.25, 0.25))
@@ -470,7 +563,10 @@ class PandaOmronWbcBackend:
         if contact is None:
             contact = self._contact_sensor.read(self.data)
         base_pose = self._base_pose()
-        base_twist = tuple(float(v) for v in self.data.qvel[self._base_v])
+        rates = self.data.qvel[self._base_v]
+        if self.base_goal_mode == "turn_in_place":
+            rates = self._chassis_twist_jacobian() @ rates
+        base_twist = tuple(float(v) for v in rates)
         torso = JointGroupObservation(
             name="torso",
             position=(float(self.data.qpos[self._torso_q]),),

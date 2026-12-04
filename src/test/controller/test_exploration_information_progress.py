@@ -55,7 +55,7 @@ def test_coverage_uses_pre_motion_snapshot_not_startup_growth():
 def test_each_exploration_step_retains_replayable_physical_map_and_outcome(tmp_path, monkeypatch):
     import json
 
-    from emet.controller.dynamem.navigation import _save_exploration_evidence
+    from emet.controller.dynamem.navigation import _save_navigation_evidence
 
     monkeypatch.setenv("EMET_EQA_EPISODE_DIR", str(tmp_path))
     obs = SimpleNamespace(rgb=np.zeros((2, 2, 3), dtype=np.uint8), depth=np.ones((2, 2)))
@@ -69,7 +69,7 @@ def test_each_exploration_step_retains_replayable_physical_map_and_outcome(tmp_p
         _last_nav_plan={"motion_outcome": "reached", "new_sensor_cells": 7},
     )
     for _ in range(2):
-        _save_exploration_evidence(agent, [0, 0, 0], [0, 0, 1])
+        _save_navigation_evidence(agent, [0, 0, 0], [0, 0, 1], source="explore")
     records = list((tmp_path / "navigation").glob("*.json"))
     assert len(records) == 2
     assert json.loads(records[0].read_text())["plan"]["new_sensor_cells"] == 7

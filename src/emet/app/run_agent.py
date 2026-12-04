@@ -714,6 +714,97 @@ def main(
             "(e.g. --habitat-scene-id Y8Y6ukxGMvn)."
         )
 
+    sim_cli_used = any(
+        [
+            sim_scene is not None and str(sim_scene).strip() != "",
+            sim_robocasa_task is not None and str(sim_robocasa_task).strip() != "",
+            sim_split is not None,
+            sim_index is not None,
+            sim_install_scene_if_missing,
+            sim_seed is not None,
+            sim_steps is not None,
+            sim_no_cameras,
+            sim_use_glx,
+            sim_show_viewer_ui,
+            sim_debug_molmospaces_spawn,
+            sim_show_subprocess_output,
+        ]
+    )
+    if sim_cli_used and not start_sim:
+        raise click.UsageError(
+            "MuJoCo sim-only flags (--scene, --split, --sim-seed, etc.) require --start-sim (not --start-habitat)."
+        )
+
+    if start_sim:
+        from emet.config.sim_launch_config import (
+            SimLaunchMolmospaces,
+            apply_sim_launch_cli_overrides,
+            resolve_serve_robot,
+            resolve_sim_launch_for_agent,
+        )
+
+        try:
+            sim_cfg = resolve_sim_launch_for_agent(
+                agent_config_path=config_path,
+                sim_config_cli=sim_config,
+                port_offset_cli=port_offset,
+                default_mujoco_table_if_missing=True,
+                default_robot=robot,
+                default_headless=headless,
+            )
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
+        if sim_cli_used:
+            try:
+                sim_cfg = apply_sim_launch_cli_overrides(
+                    sim_cfg,
+                    scene=sim_scene,
+                    split=sim_split,
+                    index=sim_index,
+                    install_scene_if_missing=True if sim_install_scene_if_missing else None,
+                    robocasa_task=sim_robocasa_task,
+                    headless=None,
+                    show_viewer_ui=True if sim_show_viewer_ui else None,
+                    no_cameras=True if sim_no_cameras else None,
+                    use_glx=True if sim_use_glx else None,
+                    seed=sim_seed,
+                    steps=sim_steps,
+                    debug_molmospaces_spawn=True if sim_debug_molmospaces_spawn else None,
+                    robot=None,
+                )
+            except ValueError as e:
+                raise click.UsageError(str(e)) from e
+        is_molmospaces = isinstance(sim_cfg, SimLaunchMolmospaces)
+        try:
+            sim_robot = resolve_serve_robot(sim_cfg.robot, is_molmospaces=is_molmospaces)
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
+        agent_id = resolve_serve_robot(robot).lower().replace("-", "_")
+        sim_id = sim_robot.lower().replace("-", "_")
+        if robot_from_cli and agent_id != sim_id:
+            raise click.UsageError(
+                f"Agent --robot {robot!r} does not match sim robot {sim_robot!r}. "
+                "Use the same id for both (or omit --robot on the agent to follow the sim)."
+            )
+        sim_cfg.robot = sim_id
+        port_offset = sim_cfg.port_offset
+        if robot != sim_id:
+            runtime = load_runtime_from_cli(
+                ctx,
+                emet_config=emet_config,
+                config_sets=config_sets,
+                agent_config=agent_config,
+                dynav_config=dynav_config,
+                robot=sim_id,
+                robot_from_default=False,
+                robot_ip=robot_ip,
+                connection=connection,
+                port_offset=port_offset,
+                zmq_discover=False,
+                force_localhost=ctx.get_parameter_source("robot_ip") == ParameterSource.DEFAULT,
+            )
+        robot = resolved_robot = sim_id
+
     if offline:
         agent_config_resolved = load_finalized_config_from_cli(
             ctx,
@@ -756,27 +847,6 @@ def main(
     if host_specs is not None:
         log.info("Remote LLM host: text=%s vl=%s", host_specs[0], host_specs[1])
 
-    sim_cli_used = any(
-        [
-            sim_scene is not None and str(sim_scene).strip() != "",
-            sim_robocasa_task is not None and str(sim_robocasa_task).strip() != "",
-            sim_split is not None,
-            sim_index is not None,
-            sim_install_scene_if_missing,
-            sim_seed is not None,
-            sim_steps is not None,
-            sim_no_cameras,
-            sim_use_glx,
-            sim_show_viewer_ui,
-            sim_debug_molmospaces_spawn,
-            sim_show_subprocess_output,
-        ]
-    )
-    if sim_cli_used and not start_sim:
-        raise click.UsageError(
-            "MuJoCo sim-only flags (--scene, --split, --sim-seed, etc.) require --start-sim (not --start-habitat)."
-        )
-
     if not offline and cmd_list:
         discord_src = ctx.get_parameter_source("discord")
         explicit_no_discord = discord_src == ParameterSource.COMMANDLINE and not discord
@@ -818,52 +888,12 @@ def main(
             raise click.UsageError("Use either --rerun-native or --headless for Rerun, not both.")
         sim_shutdown: Callable[[], None] | None = None
         if start_sim:
-            from dataclasses import replace
-
-            from emet.config.sim_launch_config import (
-                SimLaunchMolmospaces,
-                apply_sim_launch_cli_overrides,
-                resolve_serve_robot,
-                resolve_sim_launch_for_agent,
-            )
             from emet.simulation.sim_subprocess import (
                 shutdown_mujoco_server_subprocess,
                 spawn_mujoco_server_subprocess,
             )
 
             sim_shutdown = shutdown_mujoco_server_subprocess
-
-            try:
-                sim_cfg = resolve_sim_launch_for_agent(
-                    agent_config_path=config_path,
-                    sim_config_cli=sim_config,
-                    port_offset_cli=port_offset,
-                    default_mujoco_table_if_missing=True,
-                    default_robot=robot,
-                    default_headless=headless,
-                )
-            except ValueError as e:
-                raise click.UsageError(str(e)) from e
-            if sim_cli_used:
-                try:
-                    sim_cfg = apply_sim_launch_cli_overrides(
-                        sim_cfg,
-                        scene=sim_scene,
-                        split=sim_split,
-                        index=sim_index,
-                        install_scene_if_missing=True if sim_install_scene_if_missing else None,
-                        robocasa_task=sim_robocasa_task,
-                        headless=None,
-                        show_viewer_ui=True if sim_show_viewer_ui else None,
-                        no_cameras=True if sim_no_cameras else None,
-                        use_glx=True if sim_use_glx else None,
-                        seed=sim_seed,
-                        steps=sim_steps,
-                        debug_molmospaces_spawn=True if sim_debug_molmospaces_spawn else None,
-                        robot=None,
-                    )
-                except ValueError as e:
-                    raise click.UsageError(str(e)) from e
             # Stretch (passive viewer) exits when there is no DISPLAY or when stdout is not a TTY for
             # the viewer subprocess; scripted --command runs do not need a window. Force headless so
             # the sim stays up for ZMQ (4402) while the agent loads.
@@ -880,19 +910,6 @@ def main(
                     "MuJoCo server is running headless (no DISPLAY, --command/-c, or --headless) "
                     "so the sim keeps publishing observations."
                 )
-            if isinstance(sim_cfg, SimLaunchMolmospaces):
-                from emet.simulation.molmospaces_config import normalize_molmospaces_robot_key
-
-                sim_robot = resolve_serve_robot(sim_cfg.robot, is_molmospaces=True)
-                sim_cfg = replace(sim_cfg, robot=sim_robot)
-                agent_norm = normalize_molmospaces_robot_key(robot)
-                sim_norm = normalize_molmospaces_robot_key(sim_robot)
-                if robot_from_cli and agent_norm != sim_norm:
-                    raise click.UsageError(
-                        f"Agent --robot {robot!r} does not match MolmoSpaces sim robot {sim_robot!r}. "
-                        "Use the same id for both (or omit --robot on the agent to follow the sim)."
-                    )
-                robot = sim_robot
             log.info("Starting MuJoCo sim subprocess (--start-sim)…")
             spawn_mujoco_server_subprocess(
                 sim_cfg,
@@ -916,7 +933,7 @@ def main(
             )
             robot = "stretch"
             log.info("Habitat ZMQ server is up; connecting agent as stretch.")
-        log.info(f"Robot backend: {robot} (from --robot or config `{config_path}`; must match the ZMQ server).")
+        log.info("Robot backend: %s", robot)
         try:
             run_agent_with_robot(
                 robot_ip=robot_effective,

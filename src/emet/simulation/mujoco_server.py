@@ -476,7 +476,7 @@ def main(
             scene_provided_robot = bool(
                 robot_spec is not None and getattr(robot_spec, "scene_provides_mjcf", False)
             )
-            if scene_model is not None and scene_provided_robot:
+            if scene_model is not None and scene_provided_robot and os.environ.get("EMET_SIM_OBSERVED_ONLY") != "1":
                 try:
                     # Only native scene-provided robots need this model. A
                     # standalone robot has its own MJCF and should not pay the

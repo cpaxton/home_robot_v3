@@ -600,11 +600,17 @@ CHAT_SKILL_SPECS: tuple[SkillSpec, ...] = (
             "robot head range with a downward upper bound of -0.7; legacy bridges use [-1.4, -0.7]. "
             "Returned head_inspection_bounds_rad records the active bounds. Check footprint_before/after, not total map growth. "
             "If blocking cells remain, change the view within these bounds or stop. The base stays stationary. "
-            "The agent-facing inspection restores the previous measured gaze and captures a fresh task view."
+            "The agent-facing inspection restores the previous measured gaze and captures a fresh task view. "
+            "Set recover=true to explicitly allow a bounded blind-spawn recovery using up to two stationary views "
+            "and one short, independently validated base move."
         ),
         parameters={
             "type": "object",
             "properties": {
+                "recover": {
+                    "type": "boolean",
+                    "description": "Allow the bounded recovery selector to move the base if it finds a validated sweep.",
+                },
                 "target_blocker": {
                     "type": "boolean",
                     "description": "Aim at a currently unknown rejected-footprint cell.",

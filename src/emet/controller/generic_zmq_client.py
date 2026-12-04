@@ -906,6 +906,19 @@ class GenericZmqClient(ZmqStreamPauseMixin, AbstractRobotClient):
                 return True
         return False
 
+    def get_stationary_floor_view(self):
+        """Return a separately calibrated mounted-camera capture, with its own pose."""
+        with self._obs_lock:
+            packet = (self._obs or {}).get("stationary_floor_view")
+            if not isinstance(packet, dict):
+                return None
+            packet = dict(packet)
+        stamp = packet.get("image_sim_time")
+        if not isinstance(stamp, (int, float)) or not np.isfinite(stamp):
+            return None
+        observation = get_observation_from_zmq_dict(packet)
+        return (packet["camera"], stamp, observation) if observation is not None else None
+
     def get_observation(self, max_iter: int = 5) -> Observations | None:
         """Get the latest observation from the server."""
         obs = self._decoded_observation_snapshot()
@@ -1040,7 +1053,7 @@ class GenericZmqClient(ZmqStreamPauseMixin, AbstractRobotClient):
         # ``send_action(reliable=True)`` wait for the entire motion (Discord appears hung).
         # Client waits on ``at_goal`` below instead (same pattern as Stretch ``nav_blocking``).
         wait_s = float(timeout) if timeout is not None else 30.0
-        if env_sim_nav_teleport():
+        if navigation_policy != "turn_in_place" and env_sim_nav_teleport():
             warn_sim_nav_env_flags()
             action["nav_teleport"] = True
             wait_s = min(wait_s, 3.0)

@@ -285,12 +285,15 @@ class WbcPPO:
         epochs: int = 20,
         batch_size: int = 64,
         learning_rate: float = 1e-3,
+        base_action_dim: int | None = None,
+        action_slice: slice | None = None,
     ) -> dict[str, float]:
         """Behavior-clone a privileged teacher into the contract actor.
 
         Only the actor mean is trained; the critic and exploration are left for
         PPO fine-tuning. The teacher may use simulator-only targets because it
-        never enters the exported actor or checkpoint.
+        never enters the exported actor or checkpoint. A base-only pass updates
+        the selected final-layer rows and preserves all other actor outputs.
         """
         observations = np.asarray(observations, dtype=np.float32)
         actions = np.asarray(actions, dtype=np.float32)
@@ -306,7 +309,22 @@ class WbcPPO:
             raise ValueError("invalid teacher pretraining batch/learning rate")
         obs = torch.as_tensor(observations, dtype=torch.float32, device=self.device)
         target = torch.as_tensor(actions, dtype=torch.float32, device=self.device).clamp(-1.0, 1.0)
-        optimizer = torch.optim.Adam(self.policy.actor.parameters(), lr=learning_rate)
+        if base_action_dim is not None:
+            if action_slice is not None or not 1 <= base_action_dim <= self.policy.action_size:
+                raise ValueError("base_action_dim must select a valid prefix of actor outputs")
+            action_slice = slice(0, base_action_dim)
+        actor = self.policy.actor
+        if action_slice is None:
+            parameters = list(actor.parameters())
+        else:
+            final_layer = actor[-1]
+            parameters = list(final_layer.parameters())
+            with torch.no_grad():
+                features = actor[:-1](obs)
+            target = target[:, action_slice]
+            if target.shape[1] == 0:
+                raise ValueError("action_slice must select at least one actor output")
+        optimizer = torch.optim.Adam(parameters, lr=learning_rate)
         losses = []
         for _ in range(epochs):
             permutation = torch.randperm(len(obs), device=self.device)
@@ -314,13 +332,17 @@ class WbcPPO:
                 index = permutation[start : start + batch_size]
                 if len(index) < 2:
                     continue
-                prediction = torch.tanh(self.policy.actor(obs[index]))
+                if action_slice is None:
+                    logits = actor(obs[index])
+                else:
+                    logits = final_layer(features[index])[:, action_slice]
+                prediction = torch.tanh(logits)
                 loss = ((prediction - target[index]) ** 2).mean()
                 if not torch.isfinite(loss):
                     raise RuntimeError("nonfinite teacher pretraining loss")
                 optimizer.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.policy.actor.parameters(), self.config.max_grad_norm)
+                nn.utils.clip_grad_norm_(parameters, self.config.max_grad_norm)
                 optimizer.step()
                 losses.append(float(loss.detach()))
         if not losses:

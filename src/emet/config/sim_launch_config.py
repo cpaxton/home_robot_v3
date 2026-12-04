@@ -186,7 +186,10 @@ def resolve_serve_robot(
         from emet.simulation.molmospaces_config import validate_molmospaces_robot
 
         return validate_molmospaces_robot(str(robot).strip())
-    return str(robot).strip()
+    name = str(robot).strip()
+    if name.lower().replace("-", "_") in ("pandaomron", "panda_omron"):
+        return "panda_omron"
+    return name
 
 
 def build_sim_launch_config_from_serve_cli(

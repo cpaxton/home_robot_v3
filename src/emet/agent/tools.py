@@ -89,6 +89,9 @@ def navigation_feedback(agent: Any | None) -> dict:
         "goal_xyt",
         "requested_goal_xyt",
         "goal_resolution",
+        "arrival",
+        "arrival_grounding",
+        "path_m",
         "motion_outcome",
         "new_sensor_cells",
         "new_sensor_area_m2",
@@ -98,6 +101,10 @@ def navigation_feedback(agent: Any | None) -> dict:
         "min_clearance_required_m",
         "footprint",
         "approach_sampling",
+        "floor_blocker_at_start",
+        "floor_recovery",
+        "prospective_goal",
+        "frontier_sampling",
     )
     result = {key: meta[key] for key in keys if key in meta}
     candidates = meta.get("view_candidates")
@@ -577,6 +584,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         task_ok = keep_going and bool(getattr(executor, "_last_exec_ok", True))
         agent = _agent_from_context(context)
         plan_line = format_last_nav_plan_summary(agent)
+        feedback = navigation_feedback(agent)
         outcome = (getattr(agent, "_last_nav_plan", None) or {}).get("outcome") if agent else None
         head = format_nav_outcome_head(outcome, ok=task_ok, verb="Find")
         parts = [head]
@@ -587,6 +595,15 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         clr = format_base_clearance_hint(agent)
         if clr:
             parts.append(clr)
+        if isinstance(outcome, str) and outcome.startswith("rejected_swept_footprint:"):
+            parts.append("The planner rejected this sweep before dispatching it.")
+        if outcome == "insufficient_floor_coverage":
+            if feedback.get("floor_blocker_at_start"):
+                parts.append("Missing floor coverage blocks the sweep at the current base pose.")
+                if not feedback.get("floor_recovery"):
+                    parts.append("Use observe_floor with recover=true before retrying.")
+            else:
+                parts.append("The target is localized. The unvalidated approach pose is for planning only. Use observe_floor with target_blocker=true before retrying.")
         if outcome in {
             "user_cancelled",
             "aborted_waypoint_timeout",
@@ -601,7 +618,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
             "ok": task_ok,
             "status": outcome or ("ok" if task_ok else "failed"),
             "note": " ".join(parts),
-            "navigation": navigation_feedback(agent),
+            "navigation": feedback,
         }
 
     tools.append(_bind("find_objects", func=find_objects))
@@ -677,7 +694,7 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
     # -- navigation ----------------------------------------------------------
     tools.append(_bind("go_home", func=lambda: _exec("go_home", ""), executor_commands=_simple_exec_mapping("go_home")))
 
-    def observe_floor(pan_rad=None, tilt_rad=-1.0, target_blocker=False):
+    def observe_floor(pan_rad=None, tilt_rad=-1.0, target_blocker=False, recover=False):
         """Inspect downward RGB-D and recheck the rejected footprint, restoring the prior task view."""
         from emet.agent.tool_outcome import ToolOutcome
         from emet.controller.dynamem.look import inspect_floor as capture_floor
@@ -685,6 +702,10 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         agent = _agent_from_context(context)
         if agent is None:
             return ToolOutcome(False, status="unavailable", note="Robot not connected.")
+        if recover:
+            from emet.controller.dynamem.blind_spawn import recover_blind_spawn
+
+            return ToolOutcome.from_eqa_dict("observe_floor", recover_blind_spawn(agent))
         return ToolOutcome.from_eqa_dict(
             "observe_floor", capture_floor(agent, pan_rad=pan_rad, tilt_rad=tilt_rad, target_blocker=target_blocker)
         )
@@ -699,6 +720,13 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
         keep_running = executor([("rotate_in_place", "")])
         task_ok = keep_running and bool(getattr(executor, "_last_exec_ok", True))
         if not task_ok:
+            turn = getattr(_agent_from_context(context), "_last_scan_turn", None)
+            if isinstance(turn, dict):
+                return ToolOutcome(
+                    False, status=turn.get("code", "failed"),
+                    note="Scan stopped before the next heading.", tool="scan_environment",
+                    payload={"turn": turn},
+                )
             return ToolOutcome(False, status="failed", note="Scan interrupted or failed.", tool="scan_environment")
         gsize = _graph_size_line(context)
         if gsize:
@@ -728,8 +756,11 @@ def build_chat_tools(context: dict[str, Any]) -> list[Tool]:
             return "Invalid degrees: must be finite."
         deg = float(np.clip(deg, -180.0, 180.0))
         agent = getattr(executor, "agent", None)
-        from emet.controller.dynamem.relative_motion import execute_relative_motion, supports_relative_motion
+        from emet.controller.dynamem.relative_motion import execute_relative_motion, motion_capabilities, supports_relative_motion
 
+        caps = motion_capabilities(agent)
+        if caps.get("observed_only") and (not supports_relative_motion(agent) or not caps.get("turn_in_place")):
+            return {"ok": False, "status": "validated_motion_unavailable", "execution_started": False}
         if supports_relative_motion(agent):
             receipt = execute_relative_motion(agent, "rotate_base", deg)
             if receipt.get("code") == "ok":

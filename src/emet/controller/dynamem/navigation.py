@@ -17,6 +17,7 @@ from emet.controller.dynamem.constants import (
     DYNAMEM_NAV_MAX_HOPS,
     _finite_xyz_traj_target,
 )
+from emet.controller.dynamem.relative_motion import motion_capabilities
 from emet.controller.habitat_nav import (
     NavAttemptResult,
     goal_key_xy,
@@ -61,6 +62,7 @@ def _filter_unsafe_nav_traj(
     *,
     start_xyt: np.ndarray | list[float] | None = None,
     explore_goal: bool = False,
+    allow_unobserved: bool = False,
 ) -> tuple[list, str | None, float | None]:
     """Drop low-clearance / unexplored waypoints before confirm/exec.
 
@@ -76,6 +78,8 @@ def _filter_unsafe_nav_traj(
     self._last_nav_sweep_failure = {}
     if not traj:
         return [], "no_plan", None
+    if allow_unobserved and len(traj) != 1:
+        return [], "unobserved_recovery_requires_single_move", None
     if getattr(getattr(self, "space", None), "obstacle_map_mode", None) == "physical":
         from emet.motion.navigation_sweep import validate_navigation_sweep
 
@@ -84,10 +88,14 @@ def _filter_unsafe_nav_traj(
             poses = poses[:-2]
         if start_xyt is None:
             return [], "missing_measured_start", None
-        valid, reason = validate_navigation_sweep(self.space, start_xyt, poses)
+        valid, reason = validate_navigation_sweep(
+            self.space, start_xyt, poses, allow_unobserved=allow_unobserved,
+        )
         if not valid:
             self._last_nav_sweep_failure = dict(getattr(self.space, "last_validity", {}) or {})
             return [], sweep_rejection_status(reason), None
+    elif allow_unobserved:
+        return [], "validated_motion_unavailable", None
     planner = getattr(self, "planner", None)
     if planner is None:
         return list(traj), None, None
@@ -129,12 +137,16 @@ def _filter_unsafe_nav_traj(
         # Frontier-explore goals are at the unexplored edge by definition; only the
         # final goal is exempt. Interior waypoints must remain explored cells.
         is_goal = explore_goal and i == n_body - 1
-        if not is_start and not is_goal and not planner.is_explored_xy(xy):
+        unknown_goal = allow_unobserved and not planner.is_explored_xy(xy)
+        if not allow_unobserved and not is_start and not is_goal and not planner.is_explored_xy(xy):
             reject = "rejected_unexplored"
             break
         c = float(planner.clearance_at_xy(xy))
-        clearances.append(c)
-        if not is_start and min_c > 0 and c < min_c:
+        if not unknown_goal:
+            clearances.append(c)
+        # The 2D clearance field uses zero for unknown. In recovery the swept
+        # footprint above still checks those cells for occupied space and hazards.
+        if not unknown_goal and not is_start and min_c > 0 and c < min_c:
             reject = "rejected_low_clearance"
             break
         # Mid-segment samples: reject chords that scrape low-clearance cells
@@ -217,7 +229,7 @@ def _record_nav_plan_fields(self, **fields: Any) -> None:
     self._last_nav_plan = meta
 
 
-def _save_exploration_evidence(self, before, after):
+def _save_navigation_evidence(self, before, after, *, source, motion=None):
     """Retain each bounded attempt, not only the last step shown in chat."""
     import json
     import os
@@ -233,7 +245,7 @@ def _save_exploration_evidence(self, before, after):
 
     root = Path(directory) / "navigation"
     root.mkdir(parents=True, exist_ok=True)
-    stem = root / f"explore_{time.time_ns()}"
+    stem = root / f"{source}_{time.time_ns()}"
     obs = self.robot.get_observation()
     obstacles, explored = self.space.get_navigation_map()
     fields = {
@@ -260,6 +272,7 @@ def _save_exploration_evidence(self, before, after):
         receipt = command_receipt(self.robot, command)
     payload = {
         "plan": getattr(self, "_last_nav_plan", None),
+        "motion": motion,
         "navigation_receipt": receipt,
         "map_mode": self.space.obstacle_map_mode,
         "view_capture": "after_attempt; not independently synchronized to map ingestion",
@@ -288,7 +301,7 @@ def _record_arrival_coverage(self, before):
         )
 
 
-def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False):
+def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False, allow_unobserved=False):
     """Use server-owned arrival; recheck physical segments from measured poses."""
     physical = getattr(getattr(self, "space", None), "obstacle_map_mode", None) == "physical"
     segments = [[waypoint] for waypoint in waypoints] if physical else [waypoints]
@@ -296,7 +309,8 @@ def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False
         if physical:
             self.planner.reset()
             _, reason, _ = self._filter_unsafe_nav_traj(
-                segment, start_xyt=self._current_planning_xyt(), explore_goal=explore_goal
+                segment, start_xyt=self._current_planning_xyt(), explore_goal=explore_goal,
+                **({"allow_unobserved": True} if allow_unobserved else {}),
             )
             if reason:
                 self._record_nav_plan_fields(
@@ -333,6 +347,22 @@ def _execute_validated_waypoints(self, waypoints, timeout, *, explore_goal=False
     return True, None
 
 
+def _ground_visible_approach(ground, text, base_pose, distance_range):
+    """Confirm a manipulation approach from current RGB-D and base pose."""
+    result = ground(text)
+    xyz = (result.get("geometry") or {}).get("xyz")
+    if not result.get("ok") or not _finite_xyz_traj_target(xyz):
+        return None
+    xyz = np.asarray(xyz, dtype=float).reshape(-1)[:3]
+    delta = xyz[:2] - base_pose[:2]
+    distance = np.linalg.norm(delta)
+    if distance_range[0] <= distance <= distance_range[1]:
+        yaw_error = np.arctan2(delta[1], delta[0]) - base_pose[2]
+        if np.cos(yaw_error) >= np.cos(np.deg2rad(30)):
+            return xyz
+    return None
+
+
 def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
     """
     This function is used to navigate the robot give text query.
@@ -359,13 +389,44 @@ def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
     self.robot.switch_to_navigation_mode()
 
     start = self._current_planning_xyt()
+    distance_range = motion_capabilities(self).get("navigation_approach_distance_m") if text else None
+    ground = getattr(self, "ground_current_view", None)
+    verify_approach = distance_range and callable(ground)
+    if verify_approach and not getattr(self, "query_driven_memory", False):
+        xyz = _ground_visible_approach(ground, text, start, distance_range)
+        if xyz is not None:
+            self._last_nav_plan = {"mode": "navigation", "outcome": "ok", "localize_source": "current_rgbd"}
+            self._record_nav_plan_fields(arrival_grounding="grounded", arrival="visible_from_current_pose", path_m=0.0)
+            return True, xyz
     # Chunked A* (8 wps) must resume the leftover goal. Mapping used to call
     # execute_action("") once per "explore step", drop leftover, and pick a new
     # frontier — so long kitchen paths never finished and look-at never ran.
     for hop in range(DYNAMEM_NAV_MAX_HOPS):
         route = NavigationRoute.from_value(self.process_text(text, start))
-        if not route and text != "" and text is not None:
+        if not route and text:
+            target_plan = dict(getattr(self, "_last_nav_plan", None) or {})
             route = NavigationRoute.from_value(self.process_text("", start))
+            fallback = dict(getattr(self, "_last_nav_plan", None) or {})
+            footprint = fallback.get("footprint") or {}
+            checked_pose = footprint.get("checked_pose")
+            floor_blocker_at_start = bool(
+                not route
+                and footprint.get("reason") == "unobserved_footprint"
+                and checked_pose is not None
+                and np.allclose(checked_pose[:2], start[:2], atol=1e-3, rtol=0)
+                and abs(np.sin((checked_pose[2] - start[2]) / 2)) < 1e-3
+            )
+            approach_sampling = target_plan.get("approach_sampling") or {}
+            outcome = fallback.get("outcome") if route else target_plan.get("outcome")
+            if floor_blocker_at_start:
+                outcome = "insufficient_floor_coverage"
+            self._record_nav_plan_fields(
+                approach_sampling=approach_sampling,
+                frontier_sampling=fallback.get("approach_sampling", {}),
+                prospective_goal=bool(route) or "unvalidated_approach_xyt" in approach_sampling,
+                floor_blocker_at_start=floor_blocker_at_start,
+                outcome=outcome,
+            )
         if not route:
             if hop == 0:
                 logger.warning("No plan from process_text; try again.")
@@ -427,6 +488,13 @@ def execute_action(self, text: str) -> tuple[bool | None, np.ndarray | None]:
             if text and plan_meta.get("mode") == "exploration":
                 self._record_nav_plan_fields(outcome="ok_chunk")
                 return False, None
+            if verify_approach and not getattr(self, "query_driven_memory", False):
+                xyz = _ground_visible_approach(ground, text, self._current_planning_xyt(), distance_range)
+                if xyz is None:
+                    self._mark_nav_goal_blocked(reason="approach_not_confirmed_at_arrival")
+                    return None, None
+                self._record_nav_plan_fields(outcome="ok", arrival_grounding="grounded")
+                return True, xyz
             self._record_nav_plan_fields(outcome="ok")
             return True, route.target_xyz
         # Chunk: execute, grow the voxel/graph at this pose, resume leftover.
@@ -495,7 +563,7 @@ def run_exploration(self):
         else:
             self._mark_nav_goal_blocked(reason="exploration_no_progress")
     if physical:
-        _save_exploration_evidence(self, before, after)
+        _save_navigation_evidence(self, before, after, source="explore")
     if status is None:
         self.announce_action("Exploring… no valid frontier right now")
         logger.warning("Exploration failed (no valid plan or frontier).")
@@ -676,6 +744,8 @@ def process_text(self, text, start_pose):
     res = None
     point = None
     candidate_diagnostics = []
+    approach_sampling = {}
+    prospective_goal = False
 
     # Exploration: top-K frontiers → one multi-goal A* (skip sealed / unreachable).
     # Object nav stays single-goal. Leftover chunks keep the same frontier.
@@ -762,7 +832,11 @@ def process_text(self, text, start_pose):
     if point is None and res is None:
         # Query arrival has an actual RGB-D visibility gate; legacy callers keep
         # their existing planar heuristic until they adopt that contract.
-        visibility = {"require_planar_visibility": False} if query_mode and mode == "navigation" else {}
+        distance_range = motion_capabilities(self).get("navigation_approach_distance_m") if mode == "navigation" else None
+        visual_approach = distance_range and callable(getattr(self, "ground_current_view", None))
+        visibility = {"require_planar_visibility": False} if mode == "navigation" and (query_mode or visual_approach) else {}
+        if distance_range:
+            visibility["distance_range"] = distance_range
         point = self.space.sample_navigation(
             start_pose,
             self.planner,
@@ -771,6 +845,33 @@ def process_text(self, text, start_pose):
             blocked=getattr(self, "_habitat_blocked_goals", None) if mode == "exploration" else None,
             **visibility,
         )
+
+    if mode == "navigation" and point is None and res is None:
+        approach_sampling = dict(getattr(self.space, "last_target_sampling", {}) or {})
+        # A raised object can be visible above a surface marked occupied in
+        # the floor map. Try a reachable viewpoint and check fresh RGB-D there.
+        if text and (
+            approach_sampling.get("status") == "insufficient_floor_coverage"
+            or (approach_sampling.get("rejected") or {}).get("visibility", 0)
+        ):
+            view = self.space.sample_navigation(
+                start_pose, self.planner, localized_point,
+                mode="exploration", require_planar_visibility=False,
+            )
+            if view is None and approach_sampling.get("status") == "insufficient_floor_coverage":
+                view = self.space.sample_navigation(
+                    start_pose, self.planner, localized_point,
+                    mode="exploration", require_planar_visibility=False, retain_heading=True,
+                )
+            if view is not None:
+                delta = np.asarray(view) - np.asarray(start_pose)[:3]
+                yaw_change = abs(np.arctan2(np.sin(delta[2]), np.cos(delta[2])))
+                if np.linalg.norm(delta[:2]) >= 0.05 or yaw_change >= 0.15:
+                    point = view
+                    prospective_goal = True
+                    mode = "exploration"
+    elif point is None and res is None:
+        approach_sampling = dict(getattr(self.space, "last_target_sampling", {}) or {})
 
     logger.info(
         "Nav endpoint sample: localize=%s target_xy=(%.2f, %.2f) base_goal=%s",
@@ -782,7 +883,12 @@ def process_text(self, text, start_pose):
 
     if res is None:
         if point is None:
-            logger.warning("No navigation endpoint sampled (planner may fail).")
+            logger.warning(f"No navigation endpoint sampled. Sampling evidence={approach_sampling}")
+            self._record_nav_plan_fields(
+                mode=mode, localize_source=localize_source,
+                outcome=approach_sampling.get("status", "no_navigation_endpoint"),
+                approach_sampling=approach_sampling,
+            )
         else:
             res = self.planner.plan(start_pose, point)
 
@@ -791,6 +897,11 @@ def process_text(self, text, start_pose):
         n_planned = len(waypoints)
     elif res is not None:
         waypoints = None
+        self._record_nav_plan_fields(
+            mode=mode, localize_source=localize_source,
+            outcome=getattr(res, "reason", None) or "no_navigation_route",
+            approach_sampling=approach_sampling, prospective_goal=prospective_goal,
+        )
         logger.warning("Planner failure: %s", res.reason)
 
     # If we are navigating to some object of interest, send (x, y, z) of
@@ -833,6 +944,8 @@ def process_text(self, text, start_pose):
                 "outcome": reject_reason or "rejected_low_clearance",
                 "announce": f"Plan rejected ({reject_reason or 'unsafe'})",
                 "traj": [],
+                "approach_sampling": approach_sampling,
+                "prospective_goal": prospective_goal,
             }
             if reject_reason and reject_reason.startswith("rejected_swept_footprint:"):
                 self._last_nav_plan["footprint"] = dict(getattr(self, "_last_nav_sweep_failure", {}) or {})
@@ -928,6 +1041,8 @@ def process_text(self, text, start_pose):
             object_xyz=[ox, oy, oz],
             query_candidate_handle=query_candidate_handle,
             view_candidates=candidate_diagnostics,
+            approach_sampling=approach_sampling,
+            prospective_goal=prospective_goal,
             traj=list(traj),
         )
     return NavigationRoute(traj, localized_point, bool(traj) and not chunked)
@@ -942,13 +1057,37 @@ def navigate(self, text, max_step=10):
     finished = False
     step = 0
     end_point = None
+    floor_recovery = None
     while not finished and step < max_step:
         logger.debug("navigate step %s/%s", step, max_step)
         step += 1
         finished, end_point = self.execute_action(text)
         if finished is None:
+            plan = getattr(self, "_last_nav_plan", None) or {}
+            if floor_recovery is None and plan.get("floor_blocker_at_start"):
+                from emet.controller.dynamem.blind_spawn import recover_blind_spawn
+
+                floor_recovery = recover_blind_spawn(self)
+                if floor_recovery["ok"]:
+                    continue
+                self._last_nav_plan = plan
             logger.warning("Navigation failed (blocked or no progress).")
-            return None
+            break
+    if floor_recovery is not None:
+        motion = (floor_recovery.get("motion") or {}).get("data") or {}
+        self._record_nav_plan_fields(
+            floor_recovery={
+                "status": floor_recovery.get("status"),
+                "views_captured": len(floor_recovery.get("views") or ()),
+                "allowed_unobserved_floor": floor_recovery.get("allowed_unobserved_floor", False),
+                "measured_body_delta_xyt": motion.get("measured_body_delta_xyt"),
+                "candidate_rejections": [
+                    {k: candidate[k] for k in ("action", "value", "reason")}
+                    for candidate in floor_recovery.get("base_candidates", ())
+                    if candidate["reason"] is not None
+                ],
+            }
+        )
     # An intermediate exploration endpoint is not a localized target. Budget
     # exhaustion must not let callers proceed to manipulation with that point.
     return end_point if finished is True else None

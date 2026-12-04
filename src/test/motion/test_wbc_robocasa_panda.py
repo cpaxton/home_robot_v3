@@ -131,3 +131,148 @@ def test_topdown_grasp_planner_slices_8_vertex_box_and_aligns_eef_x_to_narrow_ax
     eef_x = np.array([np.cos(grasp_yaw), np.sin(grasp_yaw)])
     minor_axis = rot_z[:2, 1]
     assert abs(float(np.dot(eef_x, minor_axis))) > 0.98
+
+
+@pytest.mark.parametrize(
+    ("forces", "expected_gap", "lost_contact"),
+    [
+        ([(2.0, 2.0), (0.0, 2.0)] + [(2.0, 2.0)] * 4, 0.05, False),
+        ([(0.0, 2.0)] * 6, 0.2, True),
+    ],
+)
+def test_loaded_base_distinguishes_brief_contact_loss_from_a_drop(
+    monkeypatch, forces, expected_gap, lost_contact
+):
+    from emet.app import wbc_robocasa_pick_place as runner
+
+    class Plant:
+        _target_base = (0.3, 0.0, 0.0)
+        step_count = 0
+        control_dt = 0.05
+
+        def step(self, action):
+            self.step_count += 1
+            return None, 0.0, False, False, {}
+
+        def _base_pose(self):
+            return min(self.step_count * 0.1, 0.3), 0.0, 0.0
+
+        def finger_target_forces(self, body):
+            assert body == "carried"
+            return forces[self.step_count - 1]
+
+    plant = Plant()
+    monkeypatch.setattr(runner, "_resolve_body", lambda env, name: "carried")
+    monkeypatch.setattr(runner, "_body_pose", lambda env, name: (np.array(plant._base_pose()), None))
+
+    result = runner._run_base(
+        plant, plant, env=None, action_source=lambda: None, timeout_s=0.3, label="transport", carried_object="obj_main"
+    )
+
+    assert result["base_path_m"] == pytest.approx(0.3)
+    assert result["settled"] is not lost_contact
+    assert not result["timed_out"]
+    assert result["steps"] == (4 if lost_contact else 6)
+    retention = result["retention"]
+    assert retention["object_xy_displacement_m"] == pytest.approx(0.3)
+    assert retention["longest_bilateral_contact_gap_s"] == pytest.approx(expected_gap)
+    assert retention["lost_contact"] is lost_contact
+
+
+
+def test_loaded_base_speed_scale_reduces_the_contract_velocity_limits():
+    backend = RoboCasaPandaBackend(None)
+    original_limits = backend._base_velocity_limits()
+    backend.set_base_speed_scale(0.45)
+    np.testing.assert_allclose(backend._base_velocity_limits(), 0.45 * original_limits)
+    backend.set_base_speed_scale(1.0)
+    np.testing.assert_array_equal(backend._base_velocity_limits(), original_limits)
+
+
+def test_transport_snapshot_replays_physics_from_the_saved_state(tmp_path):
+    from types import SimpleNamespace
+
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("robosuite")
+    from robosuite.utils.binding_utils import MjSim
+
+    from emet.app.wbc_robocasa_snapshot import (
+        _ARRAYS,
+        _FIELDS,
+        load_transport_snapshot,
+        save_transport_snapshot,
+    )
+
+    sim = MjSim.from_xml_string(
+        '<mujoco><worldbody><geom type="plane" size="1 1 .1"/>'
+        '<body name="obj_main" pos="0 0 .2"><freejoint/>'
+        '<geom type="sphere" size=".05" mass="1"/></body></worldbody></mujoco>'
+    )
+    for _ in range(200):
+        sim.step()
+    sim.forward()
+    backend = SimpleNamespace(
+        model=sim.model, data=sim.data, model_fingerprint="scene", observe_contact=True,
+        **dict.fromkeys((*_FIELDS, *_ARRAYS)),
+    )
+    path = tmp_path / "carry.npz"
+    save_transport_snapshot(
+        path,
+        backend,
+        SimpleNamespace(_elapsed=1.0, horizon_s=180.0),
+        object_body="obj_main",
+        force_n=1.0,
+        scenario={"seed": 3},
+    )
+    restored, metadata = load_transport_snapshot(path)
+    assert metadata["scenario"] == {"seed": 3}
+    assert metadata["mujoco"] == mujoco.__version__
+    for _ in range(10):
+        sim.step()
+        restored.sim.step()
+        np.testing.assert_array_equal(restored.sim.data.qpos, sim.data.qpos)
+        np.testing.assert_array_equal(restored.sim.data.qvel, sim.data.qvel)
+
+
+def test_carry_guard_pauses_for_tracking_error_and_aborts_on_persistent_slip():
+    from types import SimpleNamespace
+
+    from emet.controller.manipulation.carry_retention import CarryGuard
+
+    def observation(*, error_m=0.0, jaw_gap=0.05, force=(20.0, 20.0)):
+        gripper = SimpleNamespace(position=(jaw_gap / 2, -jaw_gap / 2), force=force)
+        arm = SimpleNamespace(gripper=gripper, ee_target=(0, 0, 0, 0, 0, 0, 1),
+                              ee_pose=(error_m, 0, 0, 0, 0, 0, 1))
+        return SimpleNamespace(arms=(arm,))
+
+    guard = CarryGuard(observation(), force_n=1.0, control_dt=0.05)
+    assert guard.update(observation(error_m=0.06)) == "wrist_tracking_error"
+    assert not guard.should_abort
+    assert guard.update(observation()) is None
+    for _ in range(3):
+        assert guard.update(observation(force=(0.0, 20.0))) == "suspected_slip"
+        assert not guard.should_abort
+    assert guard.update(observation(jaw_gap=0.044)) == "suspected_slip"
+    assert guard.should_abort
+
+
+def test_slip_oracle_ignores_rigid_gripper_motion_and_labels_relative_translation(monkeypatch):
+    from emet.app import wbc_robocasa_pick_place as runner
+
+    hand = np.eye(4)
+    relative = np.eye(4)
+    relative[0, 3] = 0.1
+    monkeypatch.setattr(runner, "_resolve_body", lambda env, body: body)
+    monkeypatch.setattr(
+        runner, "_body_T", lambda env, body: hand if body == "gripper0_right_eef" else hand @ relative
+    )
+    oracle = runner._SlipOracle(None, "obj_main", translation_m=0.005, rotation_rad=0.15)
+    hand[:3, :3] = runner.Rotation.from_euler("z", 0.7).as_matrix()
+    hand[:3, 3] = (0.4, -0.2, 0.1)
+    assert oracle.sample()[2] is False
+    relative[1, 3] += 0.006
+    shift, angle, slip = oracle.sample()
+    assert shift == pytest.approx(0.006)
+    assert angle == pytest.approx(0.0)
+    assert slip
+    assert oracle.first_crossing_step == 1

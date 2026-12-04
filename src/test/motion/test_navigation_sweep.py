@@ -262,3 +262,27 @@ def test_route_proposal_is_not_reused_after_measured_divergence():
     )
     assert result.success and result.replans == 1
     assert plans == [[0.1, 0, 0]] and cancels == [True]
+
+
+def test_recovery_sweep_can_enter_unknown_but_never_occupied():
+    from types import SimpleNamespace
+    from emet.motion.navigation_sweep import validate_navigation_sweep
+
+    space = SimpleNamespace(last_validity={})
+    occupied_after = 1.0
+
+    def is_valid(pose):
+        reason = "occupied_footprint" if pose[0] >= occupied_after else "unobserved_footprint"
+        space.last_validity = {
+            "reason": reason, "unknown_cells": [[1, 2]],
+            "occupied_cells": [[1, 2]] if reason == "occupied_footprint" else [],
+        }
+        return False
+
+    space.is_valid = is_valid
+    assert validate_navigation_sweep(space, [0, 0, 0], [[0.10, 0, 0]]) == (False, "unobserved_footprint")
+    assert validate_navigation_sweep(space, [0, 0, 0], [[0.10, 0, 0]], allow_unobserved=True) == (True, None)
+    occupied_after = 0.05
+    assert validate_navigation_sweep(space, [0, 0, 0], [[0.10, 0, 0]], allow_unobserved=True) == (
+        False, "occupied_footprint"
+    )
